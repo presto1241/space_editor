@@ -60,6 +60,13 @@ pub fn show_editor_ui(world: &mut World) {
     }
 }
 
+/// What the editor UI currently has focused, refreshed every frame.
+#[derive(Resource, Default)]
+pub struct EditorFocus {
+    pub tab: Option<TabNameHolder>,
+    pub typing: bool,
+}
+
 /// This resource contains registered editor tabs and current dock tree state
 #[derive(Resource)]
 pub struct EditorUi {
@@ -136,6 +143,12 @@ impl EditorUi {
             .show_add_buttons(true)
             .show_add_popup(true)
             .show(ctx, &mut tab_viewer);
+
+        let focused = self.tree.find_active_focused().map(|(_, tab)| tab.clone());
+        if let Some(mut focus) = unsafe { cell.world_mut().get_resource_mut::<EditorFocus>() } {
+            focus.tab = focused;
+            focus.typing = ctx.wants_keyboard_input();
+        }
 
         let Some(windows_setting) =
             (unsafe { cell.world_mut().get_resource_mut::<NewWindowSettings>() })

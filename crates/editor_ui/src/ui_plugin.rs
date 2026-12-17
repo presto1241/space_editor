@@ -102,9 +102,11 @@ impl Plugin for EditorUiCore {
     #[cfg(not(tarpaulin_include))]
     fn build(&self, app: &mut App) {
         use bevy::app::MainScheduleOrder;
+        use space_editor_tabs::EditorFocus;
 
         app.init_state::<ShowEditorUi>();
         app.init_resource::<EditorUi>();
+        app.init_resource::<EditorFocus>();
 
         app.configure_sets(
             Update,

@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use bevy::{ecs::query::QueryFilter, prelude::*, utils::HashMap};
 use bevy_egui::{
-    egui::{Label, PointerButton, TextEdit, collapsing_header::CollapsingState}, *,
+    egui::{collapsing_header::CollapsingState, Label, PointerButton, TextEdit},
+    *,
 };
 use space_editor_core::prelude::*;
 use space_prefab::{component::SceneAutoChild, editor_registry::EditorRegistry};
@@ -13,7 +14,10 @@ use space_shared::*;
 
 use space_editor_tabs::prelude::*;
 
-use crate::{colors::WARN_COLOR, editor_tab_name::EditorTabName, ui_components::bundle_menus, ui_registration::BundleReg};
+use crate::{
+    colors::WARN_COLOR, editor_tab_name::EditorTabName, ui_components::bundle_menus,
+    ui_registration::BundleReg,
+};
 
 /// Event to clone entity with clone all registered components
 #[derive(Event)]
@@ -25,14 +29,53 @@ pub struct CloneEvent {
 #[derive(Default)]
 pub struct SpaceHierarchyPlugin {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Reflect)]
+pub enum SpaceHierarchyHotkey {
+    Delete,
+    Duplicate,
+    Copy,
+    Paste,
+}
+
+impl Hotkey for SpaceHierarchyHotkey {
+    fn name<'a>(&self) -> String {
+        match self {
+            Self::Delete => "Delete entity".to_string(),
+            Self::Duplicate => "Duplicate entity".to_string(),
+            Self::Copy => "Copy entity".to_string(),
+            Self::Paste => "Paste entity".to_string(),
+        }
+    }
+
+    fn context(&self) -> HotkeyContext {
+        HotkeyContext::Tab(EditorTabName::Hierarchy.into())
+    }
+}
+
 impl Plugin for SpaceHierarchyPlugin {
     #[cfg(not(tarpaulin_include))]
     fn build(&self, app: &mut App) {
         app.init_resource::<HierarchyTabState>();
+
+        app.editor_hotkey(SpaceHierarchyHotkey::Delete, vec![KeyCode::Delete]);
+        app.editor_hotkey(
+            SpaceHierarchyHotkey::Copy,
+            vec![KeyCode::ControlLeft, KeyCode::KeyC],
+        );
+        app.editor_hotkey(
+            SpaceHierarchyHotkey::Paste,
+            vec![KeyCode::ControlLeft, KeyCode::KeyV],
+        );
+        app.editor_hotkey(
+            SpaceHierarchyHotkey::Duplicate,
+            vec![KeyCode::ControlLeft, KeyCode::KeyD],
+        );
+
         app.editor_tab(EditorTabName::Hierarchy, show_hierarchy);
 
         // app.add_systems(Update, show_hierarchy.before(crate::editor::ui_camera_block).in_set(EditorSet::Editor));
         app.add_systems(Update, clone_enitites.in_set(EditorSet::Editor));
+        app.add_systems(Update, hierarchy_hotkeys.in_set(EditorSet::Editor));
         app.add_systems(
             PostUpdate,
             detect_cloned_entities
@@ -48,7 +91,7 @@ pub struct HierarchyTabState {
     pub show_editor_entities: bool,
     pub show_spawnable_bundles: bool,
     pub entity_filter: String,
-    pub anchor: Option<Entity>
+    pub anchor: Option<Entity>,
 }
 
 pub type HierarchyQueryIter<'a> = (
@@ -75,12 +118,20 @@ impl VisibleRows {
 }
 
 #[derive(Clone, Copy)]
-enum RowClick { Select(Entity), Toggle(Entity), Range(Entity, bool) }
+enum RowClick {
+    Select(Entity),
+    Toggle(Entity),
+    Range(Entity, bool),
+}
 
 impl RowClick {
     fn from_modifiers(entity: Entity, m: egui::Modifiers) -> Self {
-        if m.shift { return Self::Range(entity, m.command); }
-        if m.command { return Self::Toggle(entity); }
+        if m.shift {
+            return Self::Range(entity, m.command);
+        }
+        if m.command {
+            return Self::Toggle(entity);
+        }
         Self::Select(entity)
     }
 }
@@ -96,7 +147,7 @@ pub fn show_hierarchy(
     mut changes: EventWriter<NewChange>,
     mut state: ResMut<HierarchyTabState>,
     auto_children: Query<(), With<SceneAutoChild>>,
-    bundles: Res<BundleReg>
+    bundles: Res<BundleReg>,
 ) {
     let mut all: Vec<_> = if state.show_editor_entities {
         all_entities.iter().collect()
@@ -129,7 +180,14 @@ pub fn show_hierarchy(
     let area = ui.available_rect_before_wrap();
     let bg = ui.interact(area, ui.id().with("hierarchy_bg"), egui::Sense::click());
     bg.context_menu(|ui| {
-        hierarchy_empty_context(ui, &query, &mut selected, &mut commands, &mut changes, &bundles);
+        hierarchy_empty_context(
+            ui,
+            &query,
+            &mut selected,
+            &mut commands,
+            &mut changes,
+            &bundles,
+        );
     });
 
     if query.is_empty() {
@@ -141,45 +199,47 @@ pub fn show_hierarchy(
     let mut rows = VisibleRows::default();
 
     // Draw Scene Entities
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for (entity, _name, _children, parent) in all.iter().filter(|(_, name, _, _)| {
-            name.map(|n| n.to_lowercase())
-                .unwrap_or_else(|| "entity".to_string())
-                .contains(&lower_filter)
-        }) {
-            // Draw entities without Parents
-            if parent.is_none() {
-                if state.show_editor_entities {
-                    draw_entity::<()>(
-                        &mut commands,
-                        ui,
-                        &all_entities,
-                        *entity,
-                        &mut selected,
-                        &mut clone_events,
-                        &mut changes,
-                        &auto_children,
-                        &bundles,
-                        &mut rows
-                    );
-                // Draw entities with Parents
-                } else {
-                    draw_entity::<With<PrefabMarker>>(
-                        &mut commands,
-                        ui,
-                        &query,
-                        *entity,
-                        &mut selected,
-                        &mut clone_events,
-                        &mut changes,
-                        &auto_children,
-                        &bundles,
-                        &mut rows
-                    );
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (entity, _name, _children, parent) in all.iter().filter(|(_, name, _, _)| {
+                name.map(|n| n.to_lowercase())
+                    .unwrap_or_else(|| "entity".to_string())
+                    .contains(&lower_filter)
+            }) {
+                // Draw entities without Parents
+                if parent.is_none() {
+                    if state.show_editor_entities {
+                        draw_entity::<()>(
+                            &mut commands,
+                            ui,
+                            &all_entities,
+                            *entity,
+                            &mut selected,
+                            &mut clone_events,
+                            &mut changes,
+                            &auto_children,
+                            &bundles,
+                            &mut rows,
+                        );
+                    // Draw entities with Parents
+                    } else {
+                        draw_entity::<With<PrefabMarker>>(
+                            &mut commands,
+                            ui,
+                            &query,
+                            *entity,
+                            &mut selected,
+                            &mut clone_events,
+                            &mut changes,
+                            &auto_children,
+                            &bundles,
+                            &mut rows,
+                        );
+                    }
                 }
             }
-        }
-    });
+        });
 
     handle_selection(&mut rows, &mut state.anchor, &mut selected, &mut commands);
 }
@@ -202,7 +262,7 @@ fn draw_entity<F: QueryFilter>(
     changes: &mut EventWriter<NewChange>,
     auto_children: &Query<(), With<SceneAutoChild>>,
     bundles: &BundleReg,
-    rows: &mut VisibleRows
+    rows: &mut VisibleRows,
 ) {
     let Ok((_, name, children, parent)) = query.get(entity) else {
         return;
@@ -304,7 +364,7 @@ fn draw_entity<F: QueryFilter>(
                     clone_events,
                     selected,
                     parent,
-                    bundles
+                    bundles,
                 );
             });
         }
@@ -321,25 +381,27 @@ fn handle_selection(
     selected: &mut Query<Entity, With<Selected>>,
     commands: &mut Commands<'_, '_>,
 ) {
-    let Some(click) = rows.click else { return; };
+    let Some(click) = rows.click else {
+        return;
+    };
 
     let click = match click {
-        RowClick::Range(e, _) if anchor.and_then(|a| rows.range(a, e)).is_none() => RowClick::Select(e),
-        other => other
+        RowClick::Range(e, _) if anchor.and_then(|a| rows.range(a, e)).is_none() => {
+            RowClick::Select(e)
+        }
+        other => other,
     };
 
     match click {
         RowClick::Toggle(entity) => {
             if selected.contains(entity) {
                 commands.entity(entity).remove::<Selected>();
-            }
-            else {
+            } else {
                 commands.entity(entity).insert(Selected);
             }
 
             *anchor = Some(entity);
         }
-
 
         RowClick::Select(entity) => {
             for s in selected.iter().filter(|s| *s != entity) {
@@ -350,9 +412,10 @@ fn handle_selection(
             *anchor = Some(entity);
         }
 
-
         RowClick::Range(entity, additive) => {
-            let Some(range) = anchor.and_then(|a| rows.range(a, entity)) else { return; };
+            let Some(range) = anchor.and_then(|a| rows.range(a, entity)) else {
+                return;
+            };
             if !additive {
                 for s in selected.iter().filter(|s| !range.contains(s)) {
                     commands.entity(s).remove::<Selected>();
@@ -372,10 +435,13 @@ fn hierarchy_empty_context(
     selected: &mut Query<Entity, With<Selected>>,
     commands: &mut Commands<'_, '_>,
     changes: &mut EventWriter<'_, NewChange>,
-    bundles: &BundleReg
+    bundles: &BundleReg,
 ) {
     if ui.button("New Entity").clicked() {
-        let id = commands.spawn_empty().insert((PrefabMarker, Transform::default())).id();
+        let id = commands
+            .spawn_empty()
+            .insert((PrefabMarker, Transform::default()))
+            .id();
         changes.send(NewChange {
             change: Arc::new(AddedEntity { entity: id }),
         });
@@ -383,8 +449,7 @@ fn hierarchy_empty_context(
     }
 
     if ui.button("Select All").clicked() {
-        for (entity, ..) in query.iter()
-        {
+        for (entity, ..) in query.iter() {
             commands.entity(entity).insert(Selected);
         }
         ui.close_menu();
@@ -410,10 +475,10 @@ fn hierarchy_empty_context(
     });
 
     if let Some(bundle) = picked {
-       let entity = bundle.spawn(commands);
-       changes.send(NewChange {
-           change: Arc::new(AddedEntity { entity }),
-       });
+        let entity = bundle.spawn(commands);
+        changes.send(NewChange {
+            change: Arc::new(AddedEntity { entity }),
+        });
     }
 }
 
@@ -425,13 +490,16 @@ fn hierarchy_entity_context(
     clone_events: &mut EventWriter<'_, CloneEvent>,
     selected: &mut Query<'_, '_, Entity, With<Selected>>,
     parent: Option<&Parent>,
-    bundles: &BundleReg
+    bundles: &BundleReg,
 ) {
     // Spawn and select new entity
     if ui.button("Add child").clicked() {
         for target in selected.iter() {
             // Create and child the new entity
-            let new_id = commands.spawn_empty().insert((PrefabMarker, Transform::default())).id();
+            let new_id = commands
+                .spawn_empty()
+                .insert((PrefabMarker, Transform::default()))
+                .id();
             commands.entity(target).add_child(new_id);
 
             changes.send(NewChange {
@@ -550,5 +618,28 @@ fn detect_cloned_entities(
         changes.send(NewChange {
             change: Arc::new(AddedEntity { entity }),
         });
+    }
+}
+
+fn hierarchy_hotkeys(
+    hotkeys: Res<ButtonInput<SpaceHierarchyHotkey>>,
+    selected: Query<Entity, With<Selected>>,
+    mut commands: Commands,
+    mut changes: EventWriter<NewChange>,
+    mut clone_events: EventWriter<CloneEvent>,
+) {
+    if hotkeys.just_pressed(SpaceHierarchyHotkey::Delete) {
+        for target in selected.iter() {
+            commands.entity(target).despawn_recursive();
+            changes.send(NewChange {
+                change: Arc::new(RemovedEntity { entity: target }),
+            });
+        }
+    }
+
+    if hotkeys.just_pressed(SpaceHierarchyHotkey::Duplicate) {
+        for target in selected.iter() {
+            clone_events.send(CloneEvent { id: target });
+        }
     }
 }

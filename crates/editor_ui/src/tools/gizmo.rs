@@ -4,6 +4,7 @@ use space_editor_core::prelude::*;
 use space_shared::*;
 use transform_gizmo_egui::{EnumSet, Gizmo, GizmoExt, GizmoMode};
 
+use crate::editor_tab_name::EditorTabName;
 use crate::EditorGizmo;
 use crate::{colors::*, sizing::Sizing};
 use crate::{
@@ -56,6 +57,10 @@ impl Hotkey for GizmoHotkey {
             Self::Multiple => "Change multiple entities".to_string(),
             Self::Clone => "Clone entity".to_string(),
         }
+    }
+
+    fn context(&self) -> HotkeyContext {
+        HotkeyContext::Tab(EditorTabName::GameView.into())
     }
 }
 

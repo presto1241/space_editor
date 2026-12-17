@@ -5,9 +5,27 @@ use bevy::prelude::*;
 use bevy::reflect::GetTypeRegistration;
 use bevy::utils::HashMap;
 
+use space_editor_tabs::EditorFocus;
 #[cfg(feature = "persistence_editor")]
 use space_persistence::AppPersistenceExt;
 use space_persistence::PersistenceRegistry;
+
+use space_editor_tabs::tab_name::TabNameHolder;
+
+pub enum HotkeyContext {
+    Global,
+    Tab(TabNameHolder),
+}
+
+impl HotkeyContext {
+    /// True if a hotkey with this context may fire given the current focus.
+    pub fn is_active(&self, focus: &EditorFocus) -> bool {
+        match self {
+            Self::Global => true,
+            Self::Tab(tab) => focus.tab.as_ref() == Some(tab),
+        }
+    }
+}
 
 pub trait Hotkey:
     Send
@@ -23,6 +41,9 @@ pub trait Hotkey:
     + 'static
 {
     fn name(&self) -> String;
+    fn context(&self) -> HotkeyContext {
+        HotkeyContext::Global
+    }
 }
 
 #[derive(Resource, Reflect)]
@@ -41,6 +62,68 @@ where
             name: T::short_type_path().to_string(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Super,
+}
+
+impl Modifier {
+    const ALL: [Self; 4] = [Self::Ctrl, Self::Shift, Self::Alt, Self::Super];
+
+    /// Maps left/right variants onto one modifier.
+    fn from_key(key: KeyCode) -> Option<Self> {
+        match key {
+            KeyCode::ControlLeft | KeyCode::ControlRight => Some(Self::Ctrl),
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => Some(Self::Shift),
+            KeyCode::AltLeft | KeyCode::AltRight => Some(Self::Alt),
+            KeyCode::SuperLeft | KeyCode::SuperRight => Some(Self::Super),
+            _ => None,
+        }
+    }
+
+    /// True if either side's key is held.
+    fn is_held(self, input: &ButtonInput<KeyCode>) -> bool {
+        let (left, right) = match self {
+            Self::Ctrl => (KeyCode::ControlLeft, KeyCode::ControlRight),
+            Self::Shift => (KeyCode::ShiftLeft, KeyCode::ShiftRight),
+            Self::Alt => (KeyCode::AltLeft, KeyCode::AltRight),
+            Self::Super => (KeyCode::SuperLeft, KeyCode::SuperRight),
+        };
+        input.pressed(left) || input.pressed(right)
+    }
+}
+
+fn chord_pressed(binding: &[KeyCode], input: &ButtonInput<KeyCode>) -> bool {
+    if binding.is_empty() {
+        return false;
+    }
+    let wanted: Vec<Modifier> = binding
+        .iter()
+        .filter_map(|k| Modifier::from_key(*k))
+        .collect();
+    let keys: Vec<KeyCode> = binding
+        .iter()
+        .copied()
+        .filter(|k| Modifier::from_key(*k).is_none())
+        .collect();
+
+    if !wanted.iter().all(|m| m.is_held(input)) {
+        return false;
+    }
+    if keys.is_empty() {
+        return true;
+    } // modifier-only: held flag
+    if !keys.iter().all(|k| input.pressed(*k)) {
+        return false;
+    }
+    Modifier::ALL
+        .iter()
+        .all(|m| wanted.contains(m) || !m.is_held(input)) // exact
 }
 
 #[derive(Resource, Default)]
@@ -111,6 +194,10 @@ impl HotkeyAppExt for App {
             self.insert_resource(AllHotkeys::default());
         }
 
+        if !self.world().contains_resource::<EditorFocus>() {
+            self.insert_resource(EditorFocus::default());
+        }
+
         if !self.world().contains_resource::<HotkeySet<T>>() {
             self.insert_resource(HotkeySet::<T>::default());
             self.init_resource::<ButtonInput<T>>();
@@ -164,17 +251,14 @@ fn hotkey_mapper<T>(
     bindings: Res<HotkeySet<T>>,
     mut hotkeys: ResMut<ButtonInput<T>>,
     input: Res<ButtonInput<KeyCode>>,
+    focus: Res<EditorFocus>,
 ) where
     T: Hotkey,
 {
     hotkeys.clear();
     for (key, binding) in bindings.bindings.iter() {
-        let mut pressed = true;
-        for code in binding {
-            if !input.pressed(*code) {
-                pressed = false;
-            }
-        }
+        let active = !focus.typing && key.context().is_active(&focus);
+        let pressed = active && chord_pressed(binding, &input);
         if pressed {
             hotkeys.press(*key);
         } else {
