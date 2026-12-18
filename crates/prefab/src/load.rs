@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use bevy_scene_hook::SceneHook;
+use crate::scene_hook::SceneHook;
 use space_shared::PrefabMarker;
 
 use crate::prelude::EditorRegistryExt;
@@ -46,16 +46,9 @@ impl Plugin for LoadPlugin {
     fn build(&self, app: &mut App) {
         app.editor_registry::<PrefabLoader>();
 
-        app.add_systems(
-            Update,
-            load_prefab.after(bevy_scene_hook::Systems::SceneHookRunner),
-        );
-        app.add_systems(
-            Update,
-            conflict_resolve
-                .after(bevy_scene_hook::Systems::SceneHookRunner)
-                .before(load_prefab),
-        );
+        app.add_systems(Update, load_prefab);
+        // Scene hooks run when the instance is ready, so they land before this
+        app.add_systems(Update, conflict_resolve.before(load_prefab));
         app.add_systems(Update, auto_children);
     }
 }
@@ -90,30 +83,30 @@ fn load_prefab(
                 .insert((Transform::default(), GlobalTransform::default()));
         }
         if vis.is_none() {
-            commands.entity(e).insert(VisibilityBundle::default());
+            commands.entity(e).insert(Visibility::default());
         }
 
         //remove old scene
         if let Some(children) = children {
             for child in children {
                 if auto_children.contains(*child) {
-                    commands.entity(*child).despawn_recursive();
+                    commands.entity(*child).despawn();
                 }
             }
-            commands.entity(e).clear_children();
+            commands.entity(e).detach_all_children();
         }
 
-        let scene: Handle<DynamicScene> = assets.load(&l.path);
+        let scene: Handle<DynamicWorld> = assets.load(&l.path);
 
         let id = commands
-            .spawn(DynamicSceneBundle { scene, ..default() })
+            .spawn(DynamicWorldRoot(scene))
             .insert(SceneHook::new(move |_e, cmd| {
                 cmd.insert(PrefabAutoChild);
             }))
             .insert(PrefabAutoChild)
             .id();
 
-        commands.entity(e).push_children(&[id]);
+        commands.entity(e).add_children(&[id]);
     }
 }
 

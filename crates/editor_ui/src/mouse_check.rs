@@ -30,14 +30,14 @@ impl Default for PointerContextCheck {
 }
 
 pub fn initialize_mouse_context(
-    mut toast: EventWriter<ToastMessage>,
+    mut toast: MessageWriter<ToastMessage>,
     mut pointer_ctx: ResMut<PointerContextCheck>,
     window_q: Query<Entity, With<PrimaryWindow>>,
 ) {
-    if let Ok(window_id) = window_q.get_single() {
+    if let Ok(window_id) = window_q.single() {
         pointer_ctx.primary_window = Some(window_id);
     } else {
-        toast.send(ToastMessage::new(
+        toast.write(ToastMessage::new(
             "Could not get Primary Window",
             ToastKind::Error,
         ));
@@ -49,9 +49,11 @@ pub fn update_mouse_context(
     mut pointer_ctx: ResMut<PointerContextCheck>,
     mut egui_ctxs: EguiContexts,
 ) {
-    if let Some(window_id) = pointer_ctx.primary_window {
-        pointer_ctx.pointer_is_valid = !egui_ctxs
-            .ctx_for_entity_mut(window_id)
-            .wants_pointer_input();
-    }
+    // The egui context lives on the primary camera, which may not exist for the first frames.
+    // No context means egui can't be claiming the pointer
+    let Ok(ctx) = egui_ctxs.ctx_mut() else {
+        pointer_ctx.pointer_is_valid = true;
+        return;
+    };
+    pointer_ctx.pointer_is_valid = !ctx.egui_wants_pointer_input();
 }

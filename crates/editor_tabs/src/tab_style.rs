@@ -6,7 +6,7 @@ pub const DEFAULT_TAB_FONT_SIZE: f32 = 12.0;
 const ERROR_COLOR: Color32 = Color32::from_rgb(255, 59, 33);
 
 /// This trait use to get tab style
-pub trait TabStyle: Resource {
+pub trait TabStyle: Send + Sync + 'static {
     fn error_color(&self) -> egui::Color32;
     fn set_egui_style(&self, world: &World, style: &mut egui::Style);
     fn text_size(&self, world: &World) -> f32;

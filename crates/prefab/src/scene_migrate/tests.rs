@@ -164,6 +164,40 @@ fn renamed_fields_follow_the_alias_table() {
 }
 
 #[test]
+fn gltf_material_paths_point_at_the_standard_material() {
+    let scene = |path: &str| {
+        scene_with(
+            "space_prefab::component::AssetMaterial",
+            &format!("(path: \"{path}\")"),
+        )
+    };
+    let path_of = |node: &ron_ast::Node| {
+        let component = components(node).entry("space_prefab::component::AssetMaterial");
+        component.unwrap().field("path").unwrap().as_str().unwrap().to_string()
+    };
+
+    let (node, report) = migrate(&scene("models/low_poly_fighter_2.gltf#Material1"));
+    assert_eq!(path_of(&node), "models/low_poly_fighter_2.gltf#Material1/std");
+    assert!(has(&report, |c| matches!(c, Change::Converted { .. })));
+
+    // Windows separators from scenes authored there
+    let (node, _) = migrate(&scene("models\\\\fighter.gltf#Material2"));
+    assert_eq!(path_of(&node), "models/fighter.gltf#Material2/std");
+
+    // Already pointing at the sub-asset, or not a material label at all
+    for untouched in [
+        "models/a.gltf#Material1/std",
+        "models/a.gltf#DefaultMaterial/std",
+        "models/a.gltf#Mesh0/Primitive0",
+        "textures/plain.png",
+    ] {
+        let (node, report) = migrate(&scene(untouched));
+        assert_eq!(path_of(&node), untouched);
+        assert!(!has(&report, |c| matches!(c, Change::Converted { .. })));
+    }
+}
+
+#[test]
 fn camera3d_clear_color_moves_onto_camera() {
     let text = "(resources: {}, entities: { 1: (components: {
         \"bevy_render::camera::camera::Camera\": (order: 1),

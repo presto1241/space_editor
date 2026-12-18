@@ -581,6 +581,30 @@ impl Migrator<'_> {
             return;
         };
 
+        // Asset paths: Windows separators, and the glTF label split (`#Material0` is a
+        // GltfMaterial now, the StandardMaterial is `#Material0/std`)
+        for component in ["AssetMesh", "AssetMaterial"] {
+            let Some(Node::Str(path)) =
+                find_component(entries, component).and_then(|c| c.field_mut("path"))
+            else {
+                continue;
+            };
+            let mut fixed = path.replace('\\', "/");
+            if component == "AssetMaterial" {
+                if let Some(labelled) = standard_material_label(&fixed) {
+                    fixed = labelled;
+                }
+            }
+            if fixed != *path {
+                self.changes.push(Change::Converted {
+                    at: format!("{component}.path"),
+                    from: path.clone(),
+                    to: fixed.clone(),
+                });
+                *path = fixed;
+            }
+        }
+
         // Camera3d.clear_color lives on Camera now
         if let Some(value) = take_field(entries, "Camera3d", "clear_color") {
             let camera = find_component(entries, "Camera");
@@ -632,6 +656,18 @@ impl Migrator<'_> {
             });
         }
     }
+}
+
+/// Points an old glTF material path at its `StandardMaterial` sub-asset.
+///
+/// Returns `None` when the path doesn't end in a plain `#Material<n>` label.
+fn standard_material_label(path: &str) -> Option<String> {
+    let (_, label) = path.rsplit_once('#')?;
+    let index = label.strip_prefix("Material")?;
+    if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{path}/std"))
 }
 
 /// Finds the component entry whose type path ends in `short`.

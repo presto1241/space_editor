@@ -13,7 +13,7 @@ pub fn bundle_menus<'a>(ui: &mut egui::Ui, bundles: &'a BundleReg) -> Option<&'a
                 if !ui.button(name).clicked() { continue; }
 
                 picked = Some(bundle);
-                ui.close_menu();
+                ui.close();
             }
         });
     }

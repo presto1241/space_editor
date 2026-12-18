@@ -52,7 +52,7 @@ pub enum EditorSet {
 
 #[derive(Resource, Default)]
 pub struct PrefabMemoryCache {
-    pub scene: Option<Handle<DynamicScene>>,
+    pub scene: Option<Handle<DynamicWorld>>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,7 +62,7 @@ pub enum EditorPrefabPath {
     MemoryCache,
 }
 
-#[derive(Event)]
+#[derive(Message)]
 pub enum EditorEvent {
     Load(EditorPrefabPath),
     Save(EditorPrefabPath),

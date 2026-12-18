@@ -1,10 +1,10 @@
-use bevy::{prelude::*, sprite::Mesh2dHandle};
-use bevy_scene_hook::SceneHook;
+use bevy::prelude::*;
 #[cfg(feature = "editor")]
 use space_shared::toast::ToastMessage;
 use space_shared::PrefabMarker;
 
 use crate::prelude::ChildPath;
+use crate::scene_hook::SceneHook;
 
 use super::component::*;
 
@@ -32,7 +32,7 @@ pub fn spawn_scene(
         if let Some(children) = children {
             for e in children {
                 if auto_children.contains(*e) {
-                    commands.entity(*e).despawn_recursive();
+                    commands.entity(*e).despawn();
                 }
             }
         }
@@ -43,7 +43,10 @@ pub fn spawn_scene(
 
         commands
             .entity(e)
-            .insert(asset_server.load::<Scene>(format!("{}#{}", &prefab.path, &prefab.scene)))
+            .insert(WorldAssetRoot(asset_server.load::<WorldAsset>(format!(
+                "{}#{}",
+                &prefab.path, &prefab.scene
+            ))))
             .insert(SceneHook::new(move |e, cmd| {
                 if e.contains::<SceneAutoRoot>() {
                     cmd.insert(WantChildPath);
@@ -55,10 +58,10 @@ pub fn spawn_scene(
             }));
 
         if visibility.is_none() {
-            commands.entity(e).insert(VisibilityBundle::default());
+            commands.entity(e).insert(Visibility::default());
         }
         if transform.is_none() {
-            commands.entity(e).insert(TransformBundle::default());
+            commands.entity(e).insert(Transform::default());
         }
     }
 }
@@ -87,7 +90,7 @@ fn recursive_path(
             let mut child_path = path.clone();
             child_path.push(i);
 
-            recursive_path(commands, q_children, *child_entity, child_path);
+            recursive_path(commands, q_children, child_entity, child_path);
         }
     }
 }
@@ -100,7 +103,7 @@ pub fn sync_mesh(
 ) {
     for (e, prefab) in query.iter() {
         let mesh = meshes.add(prefab.to_mesh());
-        commands.entity(e).insert(mesh);
+        commands.entity(e).insert(Mesh3d(mesh));
     }
 }
 
@@ -113,7 +116,7 @@ pub fn sync_material(
 ) {
     for (e, prefab) in query.iter() {
         let mat = materials.add(prefab.to_material(&asset_server));
-        commands.entity(e).insert(mat);
+        commands.entity(e).insert(MeshMaterial3d(mat));
     }
 }
 
@@ -124,7 +127,7 @@ pub fn sync_2d_mesh(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     for (e, prefab) in query.iter() {
-        let mesh = bevy::sprite::Mesh2dHandle(meshes.add(prefab.to_mesh()));
+        let mesh = Mesh2d(meshes.add(prefab.to_mesh()));
         commands.entity(e).insert(mesh);
     }
 }
@@ -138,7 +141,7 @@ pub fn sync_2d_material(
 ) {
     for (e, prefab) in query.iter() {
         let mat = materials.add(prefab.to_material(&asset_server));
-        commands.entity(e).insert(mat);
+        commands.entity(e).insert(MeshMaterial2d(mat));
     }
 }
 
@@ -148,8 +151,8 @@ pub fn editor_remove_mesh(
     mut query: RemovedComponents<MeshPrimitive3dPrefab>,
 ) {
     for e in query.read() {
-        if let Some(mut cmd) = commands.get_entity(e) {
-            cmd.remove::<Handle<Mesh>>();
+        if let Ok(mut cmd) = commands.get_entity(e) {
+            cmd.remove::<Mesh3d>();
             info!("Removed mesh handle for {:?}", e);
         }
     }
@@ -161,14 +164,14 @@ pub fn editor_remove_mesh_2d(
     mut query: RemovedComponents<MeshPrimitive2dPrefab>,
 ) {
     for e in query.read() {
-        if let Some(mut cmd) = commands.get_entity(e) {
-            cmd.remove::<Handle<Mesh>>().remove::<Mesh2dHandle>();
+        if let Ok(mut cmd) = commands.get_entity(e) {
+            cmd.remove::<Mesh3d>().remove::<Mesh2d>();
             info!("Removed mesh handle for {:?}", e);
         }
     }
 }
 
-/// System to sync [`SpriteBundle`] and [`SpriteTexture`]
+/// System to sync [`Sprite`] and [`SpriteTexture`]
 pub fn sync_sprite_texture(
     mut commands: Commands,
     query: Query<(Entity, &SpriteTexture), Changed<SpriteTexture>>,
@@ -181,7 +184,7 @@ pub fn sync_sprite_texture(
     }
 }
 
-/// System to sync [`SpriteBundle`] and [`SpriteTexture`]
+/// System to sync [`Sprite`] and [`SpriteTexture`]
 pub fn sync_spritesheet(
     mut commands: Commands,
     mut query: Query<
@@ -207,17 +210,17 @@ pub fn sync_spritesheet(
             texture_atlas.to_texture_atlas(prefab, &mut texture_atlases, &asset_server)
         {
             if let Some(clip) = clips.clips.get(&clip_name.name) {
-                commands
-                    .entity(e)
-                    .insert(SpriteBundle {
-                        texture: texture_atlas.clone().texture.unwrap_or_default(),
-                        transform: Transform::from_scale(Vec3::splat(6.0)),
+                commands.entity(e).insert((
+                    Sprite {
+                        image: texture_atlas.clone().texture.unwrap_or_default(),
+                        texture_atlas: Some(TextureAtlas {
+                            layout: atlas,
+                            index: clip.first,
+                        }),
                         ..default()
-                    })
-                    .insert(TextureAtlas {
-                        layout: atlas,
-                        index: clip.first,
-                    });
+                    },
+                    Transform::from_scale(Vec3::splat(6.0)),
+                ));
             };
         }
     }
@@ -230,21 +233,18 @@ pub fn spawn_player_start(
     mut commands: Commands,
     query: Query<(Entity, &PlayerStart)>,
     asset_server: Res<AssetServer>,
-    #[cfg(feature = "editor")] mut toast: EventWriter<ToastMessage>,
+    #[cfg(feature = "editor")] mut toast: MessageWriter<ToastMessage>,
 ) {
     for (e, prefab) in query.iter() {
         let msg = format!("Spawning player start: {:?} with \"{}\"", e, &prefab.prefab);
         #[cfg(feature = "editor")]
-        toast.send(ToastMessage::new(
+        toast.write(ToastMessage::new(
             &msg,
             space_shared::toast::ToastKind::Info,
         ));
         info!(msg);
         let child = commands
-            .spawn(DynamicSceneBundle {
-                scene: asset_server.load(prefab.prefab.to_string()),
-                ..default()
-            })
+            .spawn(DynamicWorldRoot(asset_server.load(prefab.prefab.to_string())))
             .id();
         commands.entity(e).add_child(child);
     }
@@ -253,7 +253,7 @@ pub fn spawn_player_start(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::scene::ScenePlugin;
+    use bevy::world_serialization::WorldSerializationPlugin;
 
     #[test]
     fn sync_cube_mesh() {
@@ -269,7 +269,7 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&MeshPrimitive3dPrefab, &Handle<Mesh>)>();
+            .query::<(&MeshPrimitive3dPrefab, &Mesh3d)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
     }
 
@@ -288,7 +288,7 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&MaterialPrefab, &Handle<StandardMaterial>)>();
+            .query::<(&MaterialPrefab, &MeshMaterial3d<StandardMaterial>)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
     }
 
@@ -306,7 +306,7 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&MeshPrimitive2dPrefab, &Mesh2dHandle)>();
+            .query::<(&MeshPrimitive2dPrefab, &Mesh2d)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
     }
 
@@ -327,7 +327,7 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&ColorMaterialPrefab, &Handle<ColorMaterial>)>();
+            .query::<(&ColorMaterialPrefab, &MeshMaterial2d<ColorMaterial>)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
     }
 
@@ -346,13 +346,13 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&MeshPrimitive2dPrefab, &Mesh2dHandle)>();
+            .query::<(&MeshPrimitive2dPrefab, &Mesh2d)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
 
         let mut query = app
             .world_mut()
             .query_filtered::<Entity, With<MeshPrimitive2dPrefab>>();
-        let entity = query.single(&app.world_mut());
+        let entity = query.single(app.world()).unwrap();
         app.world_mut()
             .entity_mut(entity)
             .remove::<MeshPrimitive2dPrefab>();
@@ -360,7 +360,7 @@ mod tests {
         app.update();
         let mut query = app
             .world_mut()
-            .query_filtered::<Entity, With<Mesh2dHandle>>();
+            .query_filtered::<Entity, With<Mesh2d>>();
         assert_eq!(query.iter(&app.world_mut()).count(), 0);
     }
 
@@ -379,13 +379,13 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&MeshPrimitive3dPrefab, &Handle<Mesh>)>();
+            .query::<(&MeshPrimitive3dPrefab, &Mesh3d)>();
         assert_eq!(query.iter(&app.world_mut()).count(), 1);
 
         let mut query = app
             .world_mut()
             .query_filtered::<Entity, With<MeshPrimitive3dPrefab>>();
-        let entity = query.single(&app.world_mut());
+        let entity = query.single(app.world()).unwrap();
         app.world_mut()
             .entity_mut(entity)
             .remove::<MeshPrimitive3dPrefab>();
@@ -393,7 +393,7 @@ mod tests {
         app.update();
         let mut query = app
             .world_mut()
-            .query_filtered::<Entity, With<Handle<Mesh>>>();
+            .query_filtered::<Entity, With<Mesh3d>>();
         assert_eq!(query.iter(&app.world_mut()).count(), 0);
     }
 
@@ -427,9 +427,9 @@ mod tests {
             MinimalPlugins,
             AssetPlugin::default(),
             ImagePlugin::default(),
-            bevy::scene::ScenePlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
         ))
-        .add_event::<ToastMessage>();
+        .add_message::<ToastMessage>();
         app.add_systems(Startup, |mut commands: Commands| {
             commands.spawn(PlayerStart {
                 prefab: String::from("cube.glb#Scene0"),
@@ -438,15 +438,19 @@ mod tests {
         .add_systems(Update, spawn_player_start);
         app.update();
 
-        let events = app.world_mut().resource::<Events<ToastMessage>>();
-        let mut man_events = events.get_reader();
+        // Entity ids print differently across Bevy versions, so build the text from the real id
+        let mut starts = app.world_mut().query_filtered::<Entity, With<PlayerStart>>();
+        let player = starts.single(app.world()).unwrap();
+
+        let events = app.world_mut().resource::<Messages<ToastMessage>>();
+        let mut man_events = events.get_cursor();
         let mut events = man_events.read(events);
         let event = events.next().unwrap();
 
         assert_eq!(event.kind, space_shared::toast::ToastKind::Info);
         assert_eq!(
             event.text,
-            "Spawning player start: Entity { index: 0, generation: 1 } with \"cube.glb#Scene0\""
+            format!("Spawning player start: {player:?} with \"cube.glb#Scene0\"")
         );
 
         let mut query = app
@@ -462,22 +466,22 @@ mod tests {
         app.add_plugins(MinimalPlugins)
             .add_systems(Startup, |mut commands: Commands| {
                 let child_1 = commands
-                    .spawn(TransformBundle::default())
+                    .spawn(Transform::default())
                     .with_children(|c| {
-                        c.spawn(TransformBundle::default());
+                        c.spawn(Transform::default());
                     })
                     .id();
                 let child_2 = commands
-                    .spawn(TransformBundle::default())
+                    .spawn(Transform::default())
                     .with_children(|c| {
-                        c.spawn(TransformBundle::default());
+                        c.spawn(Transform::default());
                     })
                     .id();
 
                 commands
                     .spawn((
                         GltfPrefab::default(),
-                        TransformBundle::default(),
+                        Transform::default(),
                         WantChildPath,
                     ))
                     .add_child(child_1)
@@ -489,7 +493,7 @@ mod tests {
 
         let mut parent_query = app.world_mut().query_filtered::<Entity, (
             Without<WantChildPath>,
-            Without<Parent>,
+            Without<ChildOf>,
             With<Children>,
         )>();
         assert_eq!(parent_query.iter(&app.world_mut()).count(), 1);
@@ -525,9 +529,13 @@ mod tests {
 
         app.update();
 
-        let mut query = app.world_mut().query::<(&TextureAtlas, &Sprite)>();
+        let mut query = app.world_mut().query::<&Sprite>();
 
-        assert_eq!(query.iter(&app.world_mut()).count(), 1);
+        let atlas_sprites = query
+            .iter(app.world())
+            .filter(|sprite| sprite.texture_atlas.is_some())
+            .count();
+        assert_eq!(atlas_sprites, 1);
     }
 
     #[test]
@@ -539,7 +547,7 @@ mod tests {
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
-            ScenePlugin::default(),
+            WorldSerializationPlugin::default(),
         ));
         app.add_systems(Startup, |mut commands: Commands| {
             let child = commands.spawn((SceneAutoChild, DespawnTestChild)).id();
@@ -556,17 +564,17 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&Handle<Scene>, &SceneAutoRoot, &Visibility, &Transform)>();
+            .query::<(&WorldAssetRoot, &SceneAutoRoot, &Visibility, &Transform)>();
 
-        let s = query.single(&app.world());
+        let s = query.single(app.world()).unwrap();
 
         assert_eq!(
-            s.0.path().unwrap().to_string(),
+            s.0 .0.path().unwrap().to_string(),
             "low_poly_fighter_2.gltf#Scene0"
         );
 
         let mut query = app.world_mut().query::<(Entity, &DespawnTestChild)>();
-        assert!(query.get_single(&app.world_mut()).is_err());
+        assert!(query.single(app.world()).is_err());
     }
 
     #[test]
@@ -575,7 +583,7 @@ mod tests {
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin::default(),
-            ScenePlugin::default(),
+            WorldSerializationPlugin::default(),
         ));
         app.add_systems(Startup, |mut commands: Commands| {
             commands.spawn((
@@ -584,7 +592,7 @@ mod tests {
                     scene: String::from("Scene0"),
                 },
                 Visibility::Hidden,
-                TransformBundle::IDENTITY,
+                Transform::IDENTITY,
             ));
         })
         .add_systems(Update, spawn_scene);
@@ -593,9 +601,9 @@ mod tests {
 
         let mut query = app
             .world_mut()
-            .query::<(&Handle<Scene>, &Visibility, &Transform)>();
+            .query::<(&WorldAssetRoot, &Visibility, &Transform)>();
 
-        let s = query.single(&app.world());
+        let s = query.single(app.world()).unwrap();
 
         assert_eq!(s.1, Visibility::Hidden);
         assert_eq!(s.2, &Transform::IDENTITY);

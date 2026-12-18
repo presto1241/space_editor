@@ -1,5 +1,5 @@
-use bevy::{prelude::*, render::camera::CameraProjection};
-use bevy_egui::egui::{self, Key};
+use bevy::prelude::*;
+use bevy_egui::egui;
 use space_editor_core::prelude::*;
 use space_shared::*;
 use transform_gizmo_egui::{EnumSet, Gizmo, GizmoExt, GizmoMode};
@@ -179,10 +179,8 @@ impl EditorTool for GizmoTool {
             }
         }
 
-        if ui.input(|s| {
-            input.just_pressed(GizmoHotkey::Delete)
-                || (s.modifiers.shift && s.modifiers.ctrl && s.key_pressed(Key::Delete))
-        }) {
+        // Ctrl+Shift+Delete lives in EditorGlobalHotkey, so it obeys popups and windows
+        if input.just_pressed(GizmoHotkey::Delete) {
             del = true;
         }
 
@@ -199,7 +197,7 @@ impl EditorTool for GizmoTool {
         if del {
             let mut query = world.query_filtered::<Entity, With<Selected>>();
             for e in query.iter(world) {
-                commands.entity(e).despawn_recursive();
+                commands.entity(e).despawn();
             }
             return;
         }
@@ -207,7 +205,7 @@ impl EditorTool for GizmoTool {
         let (cam_transform, cam_proj) = {
             let mut cam_query =
                 world.query_filtered::<(&GlobalTransform, &Projection), With<EditorCameraMarker>>();
-            let Ok((ref_tr, ref_cam)) = cam_query.get_single(world) else {
+            let Ok((ref_tr, ref_cam)) = cam_query.single(world) else {
                 return;
             };
             (*ref_tr, ref_cam.clone())
@@ -222,10 +220,11 @@ impl EditorTool for GizmoTool {
         let cell = world.as_unsafe_world_cell();
 
         let view_matrix = Mat4::from(cam_transform.affine().inverse());
-        if multiple_pressed {
+        // Averaging an empty selection gives a NaN centre, which egui panics on
+        if multiple_pressed && !selected.is_empty() {
             let mut mean_transform = Transform::IDENTITY;
             for e in &selected {
-                let Some(ecell) = cell.get_entity(*e) else {
+                let Ok(ecell) = cell.get_entity(*e) else {
                     continue;
                 };
                 let Some(global_transform) = (unsafe { ecell.get::<GlobalTransform>() }) else {
@@ -248,7 +247,7 @@ impl EditorTool for GizmoTool {
 
             let mut loc_transform = vec![];
             for e in &selected {
-                let Some(ecell) = cell.get_entity(*e) else {
+                let Ok(ecell) = cell.get_entity(*e) else {
                     continue;
                 };
                 let Some(global_transform) = (unsafe { ecell.get::<GlobalTransform>() }) else {
@@ -317,7 +316,7 @@ impl EditorTool for GizmoTool {
                 if self.is_move_cloned_entities {
                 } else {
                     for e in selected.iter() {
-                        unsafe { cell.world_mut().send_event(CloneEvent { id: *e }) };
+                        unsafe { cell.world_mut().write_message(CloneEvent { id: *e }) };
                     }
                     self.is_move_cloned_entities = true;
                     return;
@@ -326,7 +325,7 @@ impl EditorTool for GizmoTool {
 
             if gizmo_interacted {
                 for (idx, e) in selected.iter().enumerate() {
-                    let Some(ecell) = cell.get_entity(*e) else {
+                    let Ok(ecell) = cell.get_entity(*e) else {
                         continue;
                     };
                     let Some(mut transform) = (unsafe { ecell.get_mut::<Transform>() }) else {
@@ -335,8 +334,8 @@ impl EditorTool for GizmoTool {
 
                     let new_global = global_mean.mul_transform(loc_transform[idx]);
 
-                    if let Some(parent) = unsafe { ecell.get::<Parent>() } {
-                        if let Some(parent) = cell.get_entity(parent.get()) {
+                    if let Some(parent) = unsafe { ecell.get::<ChildOf>() } {
+                        if let Ok(parent) = cell.get_entity(parent.parent()) {
                             if let Some(parent_global) = unsafe { parent.get::<GlobalTransform>() }
                             {
                                 *transform = new_global.reparented_to(parent_global);
@@ -354,7 +353,7 @@ impl EditorTool for GizmoTool {
             }
 
             for e in &selected {
-                let Some(ecell) = cell.get_entity(*e) else {
+                let Ok(ecell) = cell.get_entity(*e) else {
                     continue;
                 };
                 let Some(mut transform) = (unsafe { ecell.get_mut::<Transform>() }) else {
@@ -400,8 +399,8 @@ impl EditorTool for GizmoTool {
                     ..Default::default()
                 };
 
-                if let Some(parent) = unsafe { ecell.get::<Parent>() } {
-                    if let Some(parent) = cell.get_entity(parent.get()) {
+                if let Some(parent) = unsafe { ecell.get::<ChildOf>() } {
+                    if let Ok(parent) = cell.get_entity(parent.parent()) {
                         if let Some(parent_global) = unsafe { parent.get::<GlobalTransform>() } {
                             if let Some(global) = unsafe { ecell.get::<GlobalTransform>() } {
                                 self.gizmo.update_config(gizmo_config);
@@ -422,7 +421,7 @@ impl EditorTool for GizmoTool {
                                             disable_pan_orbit = true;
                                         } else {
                                             unsafe {
-                                                cell.world_mut().send_event(CloneEvent { id: *e })
+                                                cell.world_mut().write_message(CloneEvent { id: *e })
                                             };
                                             self.is_move_cloned_entities = true;
                                         }
@@ -449,7 +448,7 @@ impl EditorTool for GizmoTool {
                             *transform = gizmo_to_bevy_transform(&transforms[0]);
                             transform.set_changed();
                         } else {
-                            unsafe { cell.world_mut().send_event(CloneEvent { id: *e }) };
+                            unsafe { cell.world_mut().write_message(CloneEvent { id: *e }) };
                             self.is_move_cloned_entities = true;
                         }
                     } else {
@@ -461,7 +460,7 @@ impl EditorTool for GizmoTool {
             }
         }
 
-        if ui.ctx().wants_pointer_input() {
+        if ui.ctx().egui_wants_pointer_input() {
             disable_pan_orbit = true;
         }
 

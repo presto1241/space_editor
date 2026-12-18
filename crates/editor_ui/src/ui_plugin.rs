@@ -116,16 +116,17 @@ impl Plugin for EditorUiCore {
         );
 
         app.init_resource::<ScheduleEditorTabStorage>();
+        // egui only runs inside its own pass schedule, which comes after Update
+        app.add_systems(
+            bevy_egui::EguiPrimaryContextPass,
+            show_editor_ui
+                .after(menu_toolbars::top_menu)
+                .after(menu_toolbars::bottom_menu)
+                .run_if(in_state(EditorState::Editor).and_then(in_state(ShowEditorUi::Show))),
+        );
         app.add_systems(
             Update,
-            (
-                show_editor_ui
-                    .before(update_pan_orbit)
-                    .before(ui_camera_block)
-                    .after(menu_toolbars::top_menu)
-                    .after(menu_toolbars::bottom_menu),
-                set_camera_viewport,
-            )
+            set_camera_viewport
                 .in_set(UiSystemSet)
                 .before(PanOrbitCameraSystemSet),
         );
@@ -163,7 +164,7 @@ impl Plugin for EditorUiCore {
             .resource_mut::<MainScheduleOrder>()
             .insert_after(StateTransition, AfterStateTransition);
 
-        app.add_systems(Startup, (set_start_state, apply_deferred).chain());
+        app.add_systems(Startup, (set_start_state, ApplyDeferred).chain());
 
         //play systems
         app.add_systems(OnEnter(EditorState::GamePrepare), save_prefab_before_play);
@@ -200,33 +201,24 @@ impl Plugin for EditorUiCore {
             app.add_systems(OnEnter(EditorState::Editor), change_camera_in_editor);
         }
 
-        app.add_event::<selection::SelectEvent>();
 
         app.init_resource::<BundleReg>();
     }
 }
 
-/// System to block camera control if egui is using mouse
+/// System to block camera control unless the pointer is over the viewport with nothing covering it
 pub fn ui_camera_block(
-    mut ctxs: Query<&mut EguiContext, With<PrimaryWindow>>,
+    focus: Res<space_editor_tabs::EditorFocus>,
     mut state: ResMut<EditorCameraEnabled>,
     game_view: Res<GameViewTab>,
+    ui_state: Res<State<ShowEditorUi>>,
 ) {
-    let Ok(mut ctx_ref) = ctxs.get_single_mut() else {
+    // With the ui hidden the whole window is the scene
+    if *ui_state.get() == ShowEditorUi::Hide {
         return;
-    };
-    let ctx = ctx_ref.get_mut();
-    if ctx.is_using_pointer() || ctx.is_pointer_over_area() {
-        let Some(pos) = ctx.pointer_latest_pos() else {
-            return;
-        };
-        if let Some(area) = game_view.viewport_rect {
-            if area.contains(pos) {
-            } else {
-                *state = EditorCameraEnabled(false);
-            }
-        } else {
-            *state = EditorCameraEnabled(false);
-        }
     }
+    if game_view.viewport_has_pointer(&focus) {
+        return;
+    }
+    *state = EditorCameraEnabled(false);
 }

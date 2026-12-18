@@ -21,7 +21,7 @@ fn test_undo() {
     app.update();
 
     let test_id = app.world_mut().spawn_empty().id();
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id }),
     });
 
@@ -37,7 +37,7 @@ fn test_undo() {
         .unwrap()
         .set_changed();
     repeat_update(&mut app, 10);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
     app.world_mut().get_mut::<Name>(test_id).unwrap().set("foo");
     repeat_update(&mut app, 10);
@@ -46,32 +46,32 @@ fn test_undo() {
         "foo"
     );
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert_eq!(
         app.world_mut().get::<Name>(test_id).unwrap().to_string(),
         ""
     );
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 4);
     assert_eq!(
         app.world_mut().get::<Name>(test_id).unwrap().to_string(),
         "foo"
     );
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().get::<Name>(test_id).is_none());
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
-    assert!(app.world_mut().get_entity(test_id).is_none());
+    assert!(app.world_mut().get_entity(test_id).is_err());
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 2);
 
     let mut query = app.world_mut().query_filtered::<(), With<UndoMarker>>();
@@ -86,7 +86,7 @@ fn test_reflected_undo() {
     app.update();
 
     let test_id = app.world_mut().spawn_empty().id();
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id }),
     });
     repeat_update(&mut app, 2);
@@ -100,7 +100,7 @@ fn test_reflected_undo() {
         .unwrap()
         .set_changed();
     repeat_update(&mut app, 10);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
     app.world_mut()
         .get_mut::<Transform>(test_id)
@@ -120,7 +120,7 @@ fn test_reflected_undo() {
     );
     assert_eq!(app.world_mut().resource::<ChangeChain>().changes.len(), 3);
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert_eq!(
         app.world_mut()
@@ -130,7 +130,7 @@ fn test_reflected_undo() {
         Vec3::ZERO
     );
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 4);
     assert_eq!(
         app.world_mut()
@@ -139,18 +139,18 @@ fn test_reflected_undo() {
             .translation,
         Vec3::X
     );
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().get::<Transform>(test_id).is_none());
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     app.update();
     app.update();
-    assert!(app.world_mut().get_entity(test_id).is_none());
+    assert!(app.world_mut().get_entity(test_id).is_err());
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn test_reflected_redo() {
     app.update();
 
     let test_id = app.world_mut().spawn_empty().id();
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id }),
     });
     repeat_update(&mut app, 2);
@@ -175,25 +175,25 @@ fn test_reflected_redo() {
         .unwrap()
         .set_changed();
     repeat_update(&mut app, 10);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
     assert!(app.world_mut().get::<Transform>(test_id).is_none());
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 10);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
     assert!(app.world_mut().get::<Transform>(test_id).is_some());
 
     app.world_mut().entity_mut(test_id).remove::<Transform>();
     repeat_update(&mut app, 10);
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().entity(test_id).get::<Transform>().is_some());
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().entity(test_id).get::<Transform>().is_none());
 }
@@ -205,7 +205,7 @@ fn test_redo() {
     app.update();
 
     let test_id = app.world_mut().spawn(Name::default()).id();
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id }),
     });
     repeat_update(&mut app, 10);
@@ -219,15 +219,15 @@ fn test_redo() {
         .unwrap()
         .set_changed();
     repeat_update(&mut app, 10);
-    assert!(app.world_mut().get_entity(test_id).is_some());
+    assert!(app.world_mut().get_entity(test_id).is_ok());
 
     app.world_mut().entity_mut(test_id).remove::<Name>();
     repeat_update(&mut app, 10);
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().get::<Name>(test_id).is_some());
 
-    app.world_mut().send_event(UndoRedo::Redo);
+    app.world_mut().write_message(UndoRedo::Redo);
     repeat_update(&mut app, 2);
     assert!(app.world_mut().get::<Name>(test_id).is_none());
 }
@@ -235,18 +235,15 @@ fn test_redo() {
 #[test]
 fn test_undo_with_remap() {
     let mut app = configure_app();
-    app.add_plugins(HierarchyPlugin);
-
-    app.auto_reflected_undo::<Parent>();
-    app.auto_reflected_undo::<Children>();
+    app.auto_reflected_undo::<ChildOf>();
 
     let test_id_1 = app.world_mut().spawn(UndoMarker).id();
     let test_id_2 = app.world_mut().spawn(UndoMarker).id();
 
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id_1 }),
     });
-    app.world_mut().send_event(NewChange {
+    app.world_mut().write_message(NewChange {
         change: Arc::new(AddedEntity { entity: test_id_2 }),
     });
     repeat_update(&mut app, 2);
@@ -254,21 +251,26 @@ fn test_undo_with_remap() {
     repeat_update(&mut app, 2);
     app.cleanup();
 
-    app.world_mut().entity_mut(test_id_1).despawn_recursive();
-    app.world_mut().send_event(NewChange {
+    app.world_mut().entity_mut(test_id_1).despawn();
+    app.world_mut().write_message(NewChange {
         change: Arc::new(RemovedEntity { entity: test_id_1 }),
     });
     repeat_update(&mut app, 2);
 
-    app.world_mut().send_event(UndoRedo::Undo);
+    app.world_mut().write_message(UndoRedo::Undo);
     repeat_update(&mut app, 2);
 
-    assert!(app.world_mut().get_entity(test_id_1).is_none());
-    assert!(app.world_mut().get_entity(test_id_2).is_none());
-    assert_eq!(app.world_mut().entities().len(), 2);
+    assert!(app.world_mut().get_entity(test_id_1).is_err());
+    assert!(app.world_mut().get_entity(test_id_2).is_err());
 
-    let mut query = app.world_mut().query::<&Children>();
-    assert!(query.get_single(&app.world_mut()).is_ok());
+    // The restored child must point at the restored parent, and the hooks rebuild Children
+    let mut parents = app.world_mut().query::<(Entity, &Children)>();
+    let (parent, children) = parents.single(app.world()).unwrap();
+    assert_eq!(children.len(), 1);
+
+    let mut child_links = app.world_mut().query::<&ChildOf>();
+    let child_of = child_links.single(app.world()).unwrap();
+    assert_eq!(child_of.parent(), parent);
 }
 
 #[test]
@@ -297,10 +299,10 @@ fn undo_ignore_ticks() {
         .insert(Entity::PLACEHOLDER, OneFrameUndoIgnore { counter: 0 });
     storage
         .storage
-        .insert(Entity::from_raw(2), OneFrameUndoIgnore { counter: 1 });
+        .insert(Entity::from_raw_u32(2).unwrap(), OneFrameUndoIgnore { counter: 1 });
     storage
         .storage
-        .insert(Entity::from_raw(3), OneFrameUndoIgnore { counter: 2 });
+        .insert(Entity::from_raw_u32(3).unwrap(), OneFrameUndoIgnore { counter: 2 });
 
     let mut app = App::new();
     app.insert_resource(storage);

@@ -1,5 +1,5 @@
 use crate::ext::*;
-use bevy::utils::HashMap;
+use bevy::platform::collections::HashMap;
 use bevy_inspector_egui::{inspector_options::ReflectInspectorOptions, InspectorOptions};
 
 use super::material::try_image;
@@ -12,13 +12,10 @@ pub struct SpriteTexture {
 }
 
 impl SpriteTexture {
-    /// Convert [`SpriteTexture`] to [`SpriteBundle`]
-    pub fn to_sprite(&self, asset_server: &AssetServer) -> Option<SpriteBundle> {
-        let texture = try_image(&self.texture, asset_server)?;
-        Some(SpriteBundle {
-            texture,
-            ..default()
-        })
+    /// Convert [`SpriteTexture`] to [`Sprite`]
+    pub fn to_sprite(&self, asset_server: &AssetServer) -> Option<Sprite> {
+        let image = try_image(&self.texture, asset_server)?;
+        Some(Sprite { image, ..default() })
     }
 }
 
@@ -170,10 +167,14 @@ pub fn animate_sprite(
         &AnimationIndicesSpriteSheet,
         &AnimationClipName,
         &mut AnimationTimerSpriteSheet,
-        &mut TextureAtlas,
+        &mut Sprite,
     )>,
 ) {
-    for (sheet_indices, name, mut timer, mut atlas) in &mut query {
+    for (sheet_indices, name, mut timer, mut sprite) in &mut query {
+        // Sprite owns its atlas now
+        let Some(atlas) = sprite.texture_atlas.as_mut() else {
+            continue;
+        };
         timer.tick(time.delta());
         if timer.just_finished() {
             if let Some(indices) = sheet_indices.clips.get(&name.name) {
@@ -210,7 +211,7 @@ mod tests {
         let sprite = prefab.to_sprite(server);
 
         assert!(sprite.is_some());
-        let id = sprite.unwrap().texture.id();
+        let id = sprite.unwrap().image.id();
         assert!(server.get_id_handle(id).is_some());
     }
 
@@ -336,7 +337,10 @@ mod tests {
                 AnimationIndicesSpriteSheet::default(),
                 AnimationClipName::default(),
                 AnimationTimerSpriteSheet::default(),
-                TextureAtlas::default(),
+                Sprite {
+                    texture_atlas: Some(TextureAtlas::default()),
+                    ..default()
+                },
             ));
         };
         let mut app = App::new();
@@ -346,9 +350,10 @@ mod tests {
             .add_systems(Update, animate_sprite);
 
         app.update();
-        let mut query = app.world_mut().query::<&TextureAtlas>();
+        let mut query = app.world_mut().query::<&Sprite>();
 
-        let atlas = query.single(&app.world());
+        let sprite = query.single(app.world()).unwrap();
+        let atlas = sprite.texture_atlas.as_ref().unwrap();
 
         assert_eq!(atlas.index, 0);
     }

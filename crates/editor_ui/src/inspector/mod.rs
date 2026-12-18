@@ -10,8 +10,8 @@ use bevy::{
     ecs::{change_detection::MutUntyped, world::CommandQueue},
     prelude::*,
     ptr::PtrMut,
+    platform::collections::HashMap,
     reflect::ReflectFromPtr,
-    utils::HashMap,
 };
 
 use bevy_egui::{egui::TextEdit, *};
@@ -76,7 +76,7 @@ impl EditorTab for InspectorTab {
         let sizing = world.get_resource::<Sizing>().cloned().unwrap_or_default();
         let selected_entity = world
             .query_filtered::<Entity, With<Selected>>()
-            .get_single(world);
+            .single(world);
 
         let Ok(selected_entity) = selected_entity else {
             return;
@@ -101,7 +101,7 @@ impl EditorTab for InspectorTab {
             for reg in app_registry.iter() {
                 if let Some(c_id) = world.components().get_id(reg.type_id()) {
                     let name = pretty_type_name::pretty_type_name_str(
-                        world.components().get_info(c_id).unwrap().name(),
+                        &world.components().get_info(c_id).unwrap().name().to_string(),
                     );
                     let priority = components_priority.get(&name).unwrap_or(&u8::MAX);
                     components_id.push((c_id, reg.type_id(), name, priority));
@@ -111,7 +111,7 @@ impl EditorTab for InspectorTab {
             for reg in editor_registry.iter() {
                 if let Some(c_id) = world.components().get_id(reg.type_id()) {
                     let name = pretty_type_name::pretty_type_name_str(
-                        world.components().get_info(c_id).unwrap().name(),
+                        &world.components().get_info(c_id).unwrap().name().to_string(),
                     );
                     let priority = components_priority.get(&name).unwrap_or(&u8::MAX);
                     components_id.push((c_id, reg.type_id(), name, priority));
@@ -125,7 +125,7 @@ impl EditorTab for InspectorTab {
         let cell = world.as_unsafe_world_cell();
         let Some(mut state) = (unsafe { cell.get_resource_mut::<InspectState>() }) else {
             error!("Failed to load inspect state");
-            world.send_event(ToastMessage::new(
+            world.write_message(ToastMessage::new(
                 "Failed to load inspect state",
                 ToastKind::Error,
             ));
@@ -159,7 +159,7 @@ impl EditorTab for InspectorTab {
             (add_component_width - add_component_pixel_count - 16. - sizing.icon.to_size()) / 2.;
 
         let components_area = egui::ScrollArea::vertical().show(ui, |ui| {
-            if let Some(e) = cell.get_entity(selected_entity) {
+            if let Ok(e) = cell.get_entity(selected_entity) {
                 let mut name;
                 if let Some(name_struct) = unsafe { e.get::<Name>() } {
                     name = name_struct.as_str().to_string();
@@ -196,7 +196,7 @@ impl EditorTab for InspectorTab {
                 egui::Grid::new(format!("{e_id}")).show(ui, |ui| {
                     for (c_id, t_id, name, _) in &components_id {
                         if name.to_lowercase().contains(&lower_filter) {
-                            if let Some(data) = unsafe { e.get_mut_by_id(*c_id) } {
+                            if let Ok(data) = unsafe { e.get_mut_by_id(*c_id) } {
                                 let mut is_editor_component = false;
                                 let registration;
                                 if let Some(reg) = editor_registry.get(*t_id) {
@@ -211,7 +211,12 @@ impl EditorTab for InspectorTab {
                                 {
                                     let (ptr, mut set_changed) = mut_untyped_split(data);
 
-                                    let value = unsafe { reflect_from_ptr.from_ptr_mut()(ptr) };
+                                    // SAFETY: the registration was looked up from this component's own type id
+                                    let value = unsafe {
+                                        &mut *(reflect_from_ptr.raw_pointer_cast())(
+                                            ptr.as_ptr().cast::<()>(),
+                                        )
+                                    };
 
                                     if is_editor_component {
                                         if !editor_registry_resource
@@ -451,7 +456,7 @@ fn execute_inspect_command(
         match c {
             InspectCommand::AddComponent(e, id) => {
                 info!("inspector adding component {:?} to entity {:?}", id, e);
-                commands.entity(*e).add(registration.get_spawn_command(id));
+                commands.entity(*e).queue(registration.get_spawn_command(id));
             }
             InspectCommand::RemoveComponent(e, id) => {
                 registration.remove_by_id(&mut commands.entity(*e), id);

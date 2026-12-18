@@ -70,7 +70,7 @@ pub fn change_camera_in_play(
     mut editor_cameras: Query<&mut Camera, EditorModeCameraFilter>,
     mut play_cameras: Query<&mut Camera, PlayModeCameraFilter>,
     primary_window: Query<&mut Window, With<PrimaryWindow>>,
-    mut toast: EventWriter<ToastMessage>,
+    mut toast: MessageWriter<ToastMessage>,
 ) {
     if !play_cameras.is_empty() {
         editor_cameras.iter_mut().for_each(|mut cam| {
@@ -80,32 +80,32 @@ pub fn change_camera_in_play(
             cam.is_active = true;
         });
 
-        let Ok(window) = primary_window.get_single() else {
+        let Ok(window) = primary_window.single() else {
             error!("Failed to get Primary Window");
-            toast.send(ToastMessage::new(
+            toast.write(ToastMessage::new(
                 "Failed to get Primary Window",
                 space_shared::toast::ToastKind::Error,
             ));
             return;
         };
-        let Ok(mut cam) = play_cameras.get_single_mut() else {
-            error!("No play camera found");
-            toast.send(ToastMessage::new(
+        let Ok(mut cam) = play_cameras.single_mut() else {
+            warn!("No play camera found");
+            toast.write(ToastMessage::new(
                 "No play camera found",
-                space_shared::toast::ToastKind::Error,
+                space_shared::toast::ToastKind::Warning,
             ));
             return;
         };
-        cam.viewport = Some(bevy::render::camera::Viewport {
+        cam.viewport = Some(bevy::camera::Viewport {
             physical_position: UVec2::new(0, 0),
             physical_size: UVec2::new(window.width() as u32, window.height() as u32),
             depth: 0.0..1.0,
         });
     } else {
-        error!("No play camera found");
-        toast.send(ToastMessage::new(
+        warn!("No play camera found");
+        toast.write(ToastMessage::new(
             "No play camera found",
-            space_shared::toast::ToastKind::Error,
+            space_shared::toast::ToastKind::Warning,
         ));
     }
 }
@@ -156,7 +156,7 @@ pub fn draw_camera_gizmo(
 
         let transform = transform.compute_transform();
         let cuboid_transform = transform.with_scale(Vec3::new(1.0, 1.0, 2.0));
-        gizmos.cuboid(cuboid_transform, pink);
+        gizmos.cube(cuboid_transform, pink);
 
         let scale = 1.5;
 
@@ -192,8 +192,7 @@ pub fn draw_camera_gizmo(
         let rect_transform = transform.mul_transform(rect_transform);
 
         gizmos.rect(
-            rect_transform.translation,
-            rect_transform.rotation,
+            Isometry3d::new(rect_transform.translation, rect_transform.rotation),
             Vec2::splat(scale * 2.0),
             pink,
         );

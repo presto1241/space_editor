@@ -11,7 +11,9 @@ use std::fmt;
 pub const CURRENT_BEVY: &str = "0.20.1";
 
 /// Bumped when the editor's own prefab types change shape in a way old scenes need migrating for.
-pub const CURRENT_FORMAT: u32 = 1;
+///
+/// 2: glTF material paths point at the `StandardMaterial` label (`#Material0/std`).
+pub const CURRENT_FORMAT: u32 = 2;
 
 const HEADER_KEY: &str = "// space_editor:";
 
@@ -219,8 +221,8 @@ mod tests {
 
     #[test]
     fn patch_releases_are_current() {
-        let patch = "// space_editor: bevy=0.20.0 format=1\n(a: 1)";
-        assert_eq!(Stamp::verdict_for(patch), Verdict::Current);
+        let patch = format!("// space_editor: bevy=0.20.0 format={CURRENT_FORMAT}\n(a: 1)");
+        assert_eq!(Stamp::verdict_for(&patch), Verdict::Current);
     }
 
     #[test]

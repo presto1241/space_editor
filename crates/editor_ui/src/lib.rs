@@ -54,6 +54,9 @@ pub mod camera_plugin;
 ///Selection logic
 pub mod selection;
 
+/// Hotkeys that work from anywhere in the editor
+pub mod global_hotkeys;
+
 /// Editor tab name
 pub mod editor_tab_name;
 
@@ -64,28 +67,20 @@ pub mod sizing;
 
 pub mod icons;
 
-use bevy_debug_grid::{Grid, GridAxis, SubGrid, TrackedGrid};
-use bevy_mod_picking::{
-    backends::raycast::RaycastPickable,
-    events::{Down, Pointer},
-    picking_core::Pickable,
-    pointer::PointerButton,
-    prelude::*,
-    PickableBundle,
-};
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraSystemSet};
 use camera_view::CameraViewTabPlugin;
 use space_editor_core::prelude::*;
 
 use bevy::{
     app::PluginGroupBuilder,
-    input::common_conditions::input_toggle_active,
-    pbr::CascadeShadowConfigBuilder,
+    camera::{visibility::RenderLayers, ClearColorConfig},
+    light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+    picking::mesh_picking::MeshPickingCamera,
     prelude::*,
-    render::{render_resource::PrimitiveTopology, view::RenderLayers},
+    render::render_resource::PrimitiveTopology,
     window::PrimaryWindow,
 };
-use bevy_egui::{egui, EguiContext};
+use bevy_egui::egui;
 
 use space_editor_tabs::prelude::*;
 
@@ -154,7 +149,6 @@ pub mod prelude {
 /// External dependencies for editor crate
 pub mod ext {
     pub use bevy_egui;
-    pub use bevy_mod_picking;
     pub use bevy_panorbit_camera;
     pub use space_shared::ext::*;
 }
@@ -186,17 +180,21 @@ impl PluginGroup for EditorPluginGroup {
             .add(EditorSetsPlugin)
             .add(EditorDefaultBundlesPlugin)
             .add(EditorDefaultCameraPlugin)
-            .add(bevy_egui::EguiPlugin)
-            .add(EventListenerPlugin::<selection::SelectEvent>::default())
+            .add(EditorEguiSetupPlugin)
+            .add(bevy_egui::EguiPlugin::default())
             .add(DefaultInspectorConfigPlugin);
         res = EditorUiPlugin::default().add_plugins_to_group(res);
         res.add(PanOrbitCameraPlugin)
+            .add(global_hotkeys::EditorGlobalHotkeysPlugin)
             .add(selection::EditorPickingPlugin)
-            .add(bevy_debug_grid::DebugGridPlugin::without_floor_grid())
+            .add(EditorGridPlugin)
             .add(
                 WorldInspectorPlugin::default()
                     .run_if(in_state(EditorState::Game))
-                    .run_if(input_toggle_active(false, KeyCode::Escape)),
+                    .run_if(hotkey_toggle_active(
+                        false,
+                        global_hotkeys::EditorGlobalHotkey::ToggleWorldInspector,
+                    )),
             )
             .add(EditorGizmoConfigPlugin)
     }
@@ -273,12 +271,89 @@ fn game_gizmos(mut gizmos_config: ResMut<GizmoConfigStore>) {
 type AutoAddQueryFilter = (
     Without<PrefabMarker>,
     Without<Pickable>,
-    With<Parent>,
-    Changed<Handle<Mesh>>,
+    With<ChildOf>,
+    Changed<Mesh3d>,
 );
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
 pub struct EditorGizmo;
+
+/// Gizmo group for the editor ground grid, kept on the editor only render layer
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct EditorGridGizmo;
+
+/// Cell size of the main grid lines
+const GRID_SPACING: f32 = 10.0;
+/// Main grid cells on each side of the center
+const GRID_CELLS_PER_SIDE: u32 = 16;
+/// Extra lines drawn between two main grid lines
+const GRID_SUBDIVISIONS: u32 = 9;
+
+/// Draws the editor ground grid with gizmos
+pub struct EditorGridPlugin;
+
+impl Plugin for EditorGridPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_gizmo_group::<EditorGridGizmo>();
+        app.add_systems(Startup, configure_grid_gizmo);
+        app.add_systems(Update, draw_editor_grid);
+    }
+}
+
+fn configure_grid_gizmo(mut gizmos_config: ResMut<GizmoConfigStore>) {
+    gizmos_config.config_mut::<EditorGridGizmo>().0.render_layers =
+        RenderLayers::layer(LAST_RENDER_LAYER.into());
+}
+
+fn draw_editor_grid(
+    mut gizmos: Gizmos<EditorGridGizmo>,
+    camera: Query<&GlobalTransform, (With<EditorCameraMarker>, With<Camera3d>)>,
+) {
+    let Ok(camera) = camera.single() else {
+        return;
+    };
+
+    // Follow the camera in whole grid steps so the lines don't swim
+    let focus = camera.translation();
+    let center = Vec3::new(
+        (focus.x / GRID_SPACING).round() * GRID_SPACING,
+        0.0,
+        (focus.z / GRID_SPACING).round() * GRID_SPACING,
+    );
+    // Gizmo grids lie in the XY plane, so tip it onto the ground
+    let ground = Isometry3d::new(center, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+
+    let silver = Color::srgb(0.75, 0.75, 0.75).with_alpha(DEFAULT_GRID_ALPHA);
+    let grey = Color::srgb(0.5, 0.5, 0.5).with_alpha(DEFAULT_GRID_ALPHA);
+
+    let sub_spacing = GRID_SPACING / (GRID_SUBDIVISIONS + 1) as f32;
+    let sub_cells = GRID_CELLS_PER_SIDE * 2 * (GRID_SUBDIVISIONS + 1);
+    gizmos.grid(ground, UVec2::splat(sub_cells), Vec2::splat(sub_spacing), grey);
+    gizmos.grid(
+        ground,
+        UVec2::splat(GRID_CELLS_PER_SIDE * 2),
+        Vec2::splat(GRID_SPACING),
+        silver,
+    );
+
+    // Colored axes through the origin make entity gizmos easier to read at (0, 0, 0)
+    let extent = GRID_SPACING * GRID_CELLS_PER_SIDE as f32;
+    gizmos.line(
+        Vec3::new(-extent, 0.0, 0.0),
+        Vec3::new(extent, 0.0, 0.0),
+        Color::linear_rgb(0.9, 0.1, 0.1),
+    );
+    gizmos.line(
+        Vec3::new(0.0, -extent, 0.0),
+        Vec3::new(0.0, extent, 0.0),
+        Color::linear_rgb(0.1, 0.9, 0.1),
+    );
+    gizmos.line(
+        Vec3::new(0.0, 0.0, -extent),
+        Vec3::new(0.0, 0.0, extent),
+        Color::linear_rgb(0.1, 0.1, 0.9),
+    );
+}
 
 pub struct EditorGizmoPlugin;
 
@@ -289,14 +364,14 @@ impl Plugin for EditorGizmoPlugin {
 }
 
 fn save_prefab_before_play(
-    mut editor_events: EventWriter<space_shared::EditorEvent>,
-    mut toast: EventWriter<ToastMessage>,
+    mut editor_events: MessageWriter<space_shared::EditorEvent>,
+    mut toast: MessageWriter<ToastMessage>,
 ) {
-    toast.send(ToastMessage::new(
+    toast.write(ToastMessage::new(
         "Preparing prefab to save for playmode",
         space_shared::toast::ToastKind::Info,
     ));
-    editor_events.send(space_shared::EditorEvent::Save(
+    editor_events.write(space_shared::EditorEvent::Save(
         space_shared::EditorPrefabPath::MemoryCache,
     ));
 }
@@ -337,67 +412,83 @@ pub trait FlatPluginList {
     fn add_plugins_to_group(&self, group: PluginGroupBuilder) -> PluginGroupBuilder;
 }
 
+/// Turns off bevy_egui's pick-the-first-camera behaviour.
+///
+/// Which camera it picks depends on spawn and archetype order, and the editor already
+/// puts the primary context on its own UI camera, so a second pick breaks every panel.
+pub struct EditorEguiSetupPlugin;
+
+impl Plugin for EditorEguiSetupPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(bevy_egui::EguiGlobalSettings {
+            auto_create_primary_context: false,
+            ..default()
+        });
+    }
+}
+
+/// Components of the camera that owns the primary egui context.
+///
+/// egui sizes its screen to the viewport of the camera it lives on, and the editor camera's
+/// viewport is shrunk to the dock's central panel every frame. Sharing a camera would make the
+/// UI shrink along with it, so the UI gets its own full window camera that draws no scene.
+#[derive(Bundle)]
+pub struct EditorEguiContext {
+    context: bevy_egui::EguiContext,
+    primary: bevy_egui::PrimaryEguiContext,
+}
+
+impl Default for EditorEguiContext {
+    fn default() -> Self {
+        Self {
+            context: bevy_egui::EguiContext::default(),
+            primary: bevy_egui::PrimaryEguiContext,
+        }
+    }
+}
+
 /// This method prepare default lights and camera for editor UI. You can create own conditions for your editor and use this method how example
 pub fn simple_editor_setup(mut commands: Commands) {
-    commands.insert_resource(bevy::pbr::DirectionalLightShadowMap { size: 4096 });
+    commands.insert_resource(DirectionalLightShadowMap { size: 4096 });
     // light
     commands.spawn((
-        DirectionalLightBundle {
-            directional_light: DirectionalLight {
-                shadows_enabled: true,
-                ..default()
-            },
-            transform: Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
-            cascade_shadow_config: CascadeShadowConfigBuilder::default().into(),
+        DirectionalLight {
+            shadow_maps_enabled: true,
             ..default()
         },
+        Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CascadeShadowConfigBuilder::default().build(),
         Name::from("Editor Level Light"),
     ));
 
-    // grid
-    let grid_render_layer = RenderLayers::layer(LAST_RENDER_LAYER.into());
-    let silver = Color::srgb(0.75, 0.75, 0.75);
-    let grey = Color::srgb(0.5, 0.5, 0.5);
-
+    // Full window camera that only hosts egui, drawn above every scene camera
     commands.spawn((
-        Grid {
-            spacing: 10.0_f32,
-            count: 16,
-            color: silver.with_alpha(DEFAULT_GRID_ALPHA),
-            alpha_mode: AlphaMode::Blend,
+        Camera2d,
+        Camera {
+            order: 1000,
+            clear_color: ClearColorConfig::None,
+            ..default()
         },
-        SubGrid {
-            count: 9,
-            color: grey.with_alpha(DEFAULT_GRID_ALPHA),
-        },
-        // Darker grid to make it easier to see entity gizmos when Transform (0, 0, 0)
-        GridAxis {
-            x: Some(Color::linear_rgb(0.9, 0.1, 0.1)),
-            y: Some(Color::linear_rgb(0.1, 0.9, 0.1)),
-            z: Some(Color::linear_rgb(0.1, 0.1, 0.9)),
-        },
-        TrackedGrid::default(),
-        TransformBundle::default(),
-        VisibilityBundle::default(),
-        Name::from("Debug Grid"),
-        grid_render_layer,
+        // Renders nothing itself
+        RenderLayers::none(),
+        DisableCameraSkip,
+        NotShowCamera,
+        Name::from("Editor Egui Camera"),
+        EditorEguiContext::default(),
     ));
 
     // camera
     commands.spawn((
-        Camera3dBundle {
-            transform: Transform::from_xyz(-2.0, 2.5, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-            camera: Camera {
-                order: 100,
-                ..default()
-            },
+        Camera3d::default(),
+        Transform::from_xyz(-2.0, 2.5, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Camera {
+            order: 100,
             ..default()
         },
         bevy_panorbit_camera::PanOrbitCamera::default(),
         EditorCameraMarker,
         Name::from("Editor Camera"),
-        PickableBundle::default(),
-        RaycastPickable,
+        MeshPickingCamera,
         all_render_layers(),
     ));
 }
@@ -409,42 +500,36 @@ pub fn game_mode_changed(
 ) {
     if mode.is_changed() {
         for editor_camera in editor_camera_query.iter() {
-            commands.entity(editor_camera).despawn_recursive();
+            commands.entity(editor_camera).despawn();
         }
 
         if mode.is_3d() {
             // 3D camera
             commands.spawn((
-                Camera3dBundle {
-                    transform: Transform::from_xyz(-2.0, 2.5, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
-                    camera: Camera {
-                        // We had too many editor cameras at order 0
-                        order: 100,
-                        ..default()
-                    },
+                Camera3d::default(),
+                Transform::from_xyz(-2.0, 2.5, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+                Camera {
+                    // We had too many editor cameras at order 0
+                    order: 100,
                     ..default()
                 },
                 bevy_panorbit_camera::PanOrbitCamera::default(),
                 EditorCameraMarker,
                 Name::from("Editor Camera"),
-                PickableBundle::default(),
-                RaycastPickable,
+                MeshPickingCamera,
                 all_render_layers(),
             ));
         } else {
             // 2D camera
             commands.spawn((
-                Camera2dBundle {
-                    camera: Camera {
-                        order: 100,
-                        ..default()
-                    },
+                Camera2d,
+                Camera {
+                    order: 100,
                     ..default()
                 },
                 EditorCameraMarker,
                 Name::from("Editor 2D Camera"),
-                PickableBundle::default(),
-                RaycastPickable,
+                MeshPickingCamera,
                 all_render_layers(),
             ));
         }

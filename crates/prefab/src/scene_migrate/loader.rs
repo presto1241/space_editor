@@ -185,7 +185,10 @@ impl AssetLoader for MigratingWorldLoader {
             if !dropped.is_empty() {
                 text.push_str(&format!(", {} unknown component types dropped", dropped.len()));
             }
-            self.notices.push(text, ToastKind::Warning);
+            // A stale stamp on an otherwise current scene isn't worth interrupting for
+            if !upgrade.report.changes.is_empty() || !dropped.is_empty() {
+                self.notices.push(text, ToastKind::Warning);
+            }
         } else if matches!(upgrade.verdict, Verdict::Newer(_)) {
             warn!(
                 "Scene {path} was saved by a newer version ({}), loading it as it is",

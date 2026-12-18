@@ -1,4 +1,4 @@
-use bevy::math::primitives as math_shapes;
+use bevy::shape as math_shapes;
 use bevy::prelude::*;
 use space_shared::ext::bevy_inspector_egui::prelude::*;
 
@@ -425,7 +425,7 @@ impl Default for RegularPolygonPrefab {
         let def = math_shapes::RegularPolygon::default();
         Self {
             circumcircle_radius: def.circumcircle.radius * 10.,
-            sides: def.sides,
+            sides: def.sides as usize,
         }
     }
 }
@@ -436,7 +436,7 @@ impl RegularPolygonPrefab {
             circumcircle: Circle {
                 radius: self.circumcircle_radius,
             },
-            sides: self.sides,
+            sides: self.sides as u32,
         };
         Mesh::from(data)
     }

@@ -10,6 +10,9 @@ pub mod load;
 pub mod plugins;
 /// Contains systems for saving prefab
 pub mod save;
+/// Runs callbacks on entities of freshly spawned world instances
+pub mod scene_hook;
+pub mod scene_migrate;
 /// Contains systems for spawning prefabs
 pub mod spawn_system;
 

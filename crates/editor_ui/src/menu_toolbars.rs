@@ -12,7 +12,15 @@ use space_editor_core::{
     toast::{ClearToastMessage, ToastStorage},
 };
 use space_editor_tabs::prelude::*;
-use space_prefab::{component::GltfPrefab, load::PrefabBundle, plugins::PrefabPlugin};
+use space_prefab::{
+    component::GltfPrefab,
+    load::PrefabBundle,
+    plugins::PrefabPlugin,
+    scene_migrate::{
+        project::{migrate_project, FileOutcome, ProjectSummary},
+        MigrateOptions,
+    },
+};
 use space_shared::{ext::egui_file, *};
 use space_undo::{AddedEntity, NewChange, RemovedEntity};
 
@@ -35,26 +43,25 @@ impl Plugin for BottomMenuPlugin {
         app.init_resource::<EditorLoader>();
         app.init_resource::<MenuToolbarState>();
 
+        // egui only runs inside its own pass schedule, so the panels live there
         app.add_systems(
-            Update,
+            EguiPrimaryContextPass,
             bottom_menu
-                .before(EditorLoadSet)
-                .in_set(EditorSet::Editor)
                 .run_if(in_state(EditorState::Editor).and_then(in_state(ShowEditorUi::Show))),
         );
         app.add_systems(
-            Update,
-            top_menu
-                .before(EditorLoadSet)
-                .in_set(EditorSet::Editor)
-                .run_if(in_state(EditorState::Editor).and_then(in_state(ShowEditorUi::Show))),
+            EguiPrimaryContextPass,
+            top_menu.run_if(in_state(EditorState::Editor).and_then(in_state(ShowEditorUi::Show))),
         );
-        app.add_systems(Update, in_game_menu.in_set(EditorSet::Game));
-        app.add_event::<MenuLoadEvent>();
+        app.add_systems(
+            EguiPrimaryContextPass,
+            in_game_menu.run_if(in_state(EditorState::Game)),
+        );
+        app.add_message::<MenuLoadEvent>();
     }
 }
 
-#[derive(Event)]
+#[derive(Message)]
 pub struct MenuLoadEvent {
     pub path: String,
 }
@@ -76,13 +83,15 @@ fn in_game_menu(
     mut state: ResMut<NextState<EditorState>>,
     mut time: ResMut<Time<Virtual>>,
     sizing: Res<Sizing>,
-) {
-    egui::TopBottomPanel::top("top_gameplay_panel")
-        .min_height(&sizing.icon.to_size() + 8.)
-        .show(ctxs.ctx_mut(), |ui| {
+) -> Result {
+    let ctx: &egui::Context = ctxs.ctx_mut()?;
+    space_editor_tabs::root_ui::with_root_ui(ctx, |root_ui| {
+        egui::Panel::top(egui::Id::new("top_gameplay_panel"))
+        .min_size(sizing.icon.to_size() + 8.)
+        .show(root_ui, |ui| {
             let frame_duration = time.delta();
             if !time.is_paused() {
-                *smoothed_dt = (*smoothed_dt).mul_add(0.98, time.delta_seconds() * 0.02);
+                *smoothed_dt = (*smoothed_dt).mul_add(0.98, time.delta_secs() * 0.02);
             }
             let layout = egui::Layout::left_to_right(Align::Center).with_main_align(Align::Center);
             ui.with_layout(layout, |ui| {
@@ -103,6 +112,8 @@ fn in_game_menu(
                     }
                 }
                 if ui.button(to_richtext("⏹", &sizing.icon)).clicked() {
+                    // Don't leave the clock paused for the editor
+                    time.unpause();
                     state.set(EditorState::Editor);
                 }
                 if ui
@@ -134,6 +145,8 @@ fn in_game_menu(
                 }
             });
         });
+    });
+    Ok(())
 }
 
 #[derive(Resource, Default)]
@@ -145,6 +158,8 @@ pub struct MenuToolbarState {
     pub subscene_dialog: Option<egui_file::FileDialog>,
     show_toasts: bool,
     pub path: String,
+    /// Dry run results waiting for the user to confirm migrating the project's scenes.
+    pub migrate_preview: Option<Vec<FileOutcome>>,
 }
 
 pub fn bottom_menu(
@@ -152,19 +167,20 @@ pub fn bottom_menu(
     query: Query<HierarchyQueryIter, With<PrefabMarker>>,
     mut ctxs: EguiContexts,
     _state: ResMut<NextState<EditorState>>,
-    mut changes: EventWriter<NewChange>,
+    mut changes: MessageWriter<NewChange>,
     mut state: ResMut<HierarchyTabState>,
     ui_reg: Res<BundleReg>,
     menu_state: Res<MenuToolbarState>,
     sizing: Res<Sizing>,
     q_pan_cam: Query<&PanOrbitCamera>,
-) {
-    let ctx = ctxs.ctx_mut();
-    egui::TopBottomPanel::bottom("bottom_menu")
-        .min_height(&sizing.icon.to_size().max(sizing.text) + 4.)
-        .show(ctx, |ui| {
-            ui.style_mut().spacing.menu_margin = Margin::symmetric(16., 8.);
-            egui::menu::bar(ui, |ui| {
+) -> Result {
+    let ctx: &egui::Context = ctxs.ctx_mut()?;
+    space_editor_tabs::root_ui::with_root_ui(ctx, |root_ui| {
+        egui::Panel::bottom(egui::Id::new("bottom_menu"))
+        .min_size(sizing.icon.to_size().max(sizing.text) + 4.)
+        .show(root_ui, |ui| {
+            ui.style_mut().spacing.menu_margin = Margin::symmetric(16, 8);
+            egui::MenuBar::new().ui(ui, |ui| {
                 let stl = ui.style_mut();
                 stl.spacing.button_padding = egui::Vec2::new(8., 2.);
 
@@ -177,9 +193,9 @@ pub fn bottom_menu(
                     .clicked()
                 {
                     for (entity, _, _, _parent) in query.iter() {
-                        commands.entity(entity).despawn_recursive();
+                        commands.entity(entity).despawn();
 
-                        changes.send(NewChange {
+                        changes.write(NewChange {
                             change: Arc::new(RemovedEntity { entity }),
                         });
                     }
@@ -190,7 +206,7 @@ pub fn bottom_menu(
                     .clicked()
                 {
                     let id = commands.spawn_empty().insert(PrefabMarker).id();
-                    changes.send(NewChange {
+                    changes.write(NewChange {
                         change: Arc::new(AddedEntity { entity: id }),
                     });
                 }
@@ -216,9 +232,9 @@ pub fn bottom_menu(
                 if state.show_spawnable_bundles {
                     egui::Window::new("Bundles")
                         .frame(
-                            egui::Frame::none()
-                                .inner_margin(Margin::symmetric(8., 4.))
-                                .rounding(3.)
+                            egui::Frame::new()
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .corner_radius(3.)
                                 .stroke(stroke_default_color())
                                 .fill(SPECIAL_BG_COLOR),
                         )
@@ -228,7 +244,7 @@ pub fn bottom_menu(
                         .default_size(egui::Vec2::new(80., 80.))
                         .title_bar(false)
                         .show(ctx, |ui| {
-                            egui::menu::bar(ui, |ui| {
+                            egui::MenuBar::new().ui(ui, |ui| {
                                 ui.spacing();
                                 for (category_name, category_bundle) in ui_reg.bundles.iter() {
                                     ui.menu_button(category_name, |ui| {
@@ -242,16 +258,14 @@ pub fn bottom_menu(
                                             let button = egui::Button::new(name).ui(ui);
                                             if button.clicked() {
                                                 let entity = dyn_bundle.spawn(&mut commands);
-                                                if let Ok(pan_cam) = q_pan_cam.get_single() {
+                                                if let Ok(pan_cam) = q_pan_cam.single() {
                                                     commands.entity(entity).insert(
-                                                        SpatialBundle::from_transform(
-                                                            Transform::from_translation(
-                                                                pan_cam.focus,
-                                                            ),
+                                                        Transform::from_translation(
+                                                            pan_cam.focus,
                                                         ),
                                                     );
                                                 }
-                                                changes.send(NewChange {
+                                                changes.write(NewChange {
                                                     change: Arc::new(AddedEntity { entity }),
                                                 });
                                             }
@@ -279,30 +293,35 @@ pub fn bottom_menu(
                 ));
             });
         });
+    });
+    Ok(())
 }
 
 pub fn top_menu(
     mut commands: Commands,
     mut ctxs: EguiContexts,
     _state: ResMut<NextState<EditorState>>,
-    mut events: EventReader<MenuLoadEvent>,
+    mut events: MessageReader<MenuLoadEvent>,
     mut menu_state: ResMut<MenuToolbarState>,
-    mut editor_events: EventWriter<EditorEvent>,
-    mut clear_toast: EventWriter<ClearToastMessage>,
+    mut editor_events: MessageWriter<EditorEvent>,
+    mut clear_toast: MessageWriter<ClearToastMessage>,
+    mut toast_writer: MessageWriter<space_shared::toast::ToastMessage>,
+    registry: Res<AppTypeRegistry>,
     background_tasks: Res<BackgroundTaskStorage>,
     toasts: Res<ToastStorage>,
     sizing: Res<Sizing>,
-) {
-    let ctx = ctxs.ctx_mut();
-    egui::TopBottomPanel::top("top_menu_bar")
+) -> Result {
+    let ctx: &egui::Context = ctxs.ctx_mut()?;
+    space_editor_tabs::root_ui::with_root_ui(ctx, |root_ui| {
+        egui::Panel::top(egui::Id::new("top_menu_bar"))
         /*.min_height(&sizing.icon.to_size() + 8.)*/
-        .exact_height(32.0)
-        .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::ZERO))
-        .show(ctx, |ui| {
+        .exact_size(32.0)
+        .frame(egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(Margin::ZERO))
+        .show(root_ui, |ui| {
             //ui.style_mut().spacing.menu_margin = Margin::symmetric(16., 8.);
             //ui.style_mut().spacing.menu_margin = Margin::ZERO;
             let bar_height = ui.available_height();
-            egui::menu::bar(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
                 let stl = ui.style_mut();
                 stl.spacing.button_padding = egui::Vec2::new(4., 2.);
                 //stl.spacing.button = egui::Vec2::ZERO;
@@ -312,7 +331,7 @@ pub fn top_menu(
                 let open_button = egui::Button::new(to_label("File", sizing.text))
                     .min_size(egui::vec2(0.0, bar_height));
                 if ui.add(open_button).clicked() {
-                    let mut dialog = egui_file::FileDialog::open_file(Some("assets/".into()))
+                    let mut dialog = egui_file::FileDialog::open_file().initial_path("assets/")
                         .show_files_filter(Box::new(|path| {
                             path.to_str().unwrap().ends_with(".scn.ron")
                         }))
@@ -331,7 +350,7 @@ pub fn top_menu(
                                 //remove .scn.ron
                                 path = path.replace(".scn.ron", "");
                                 menu_state.path = path;
-                                editor_events.send(EditorEvent::Load(EditorPrefabPath::File(
+                                editor_events.write(EditorEvent::Load(EditorPrefabPath::File(
                                     format!("{}.scn.ron", menu_state.path.clone()),
                                 )));
                             }
@@ -361,7 +380,7 @@ pub fn top_menu(
                     .clicked()
                 {
                     let mut save_dialog =
-                        egui_file::FileDialog::save_file(Some("./assets/scenes".into()))
+                        egui_file::FileDialog::save_file().initial_path("./assets/scenes")
                             .default_filename("Scene0.scn.ron")
                             .title("Save Scene");
                     save_dialog.open();
@@ -376,7 +395,7 @@ pub fn top_menu(
                             if path.ends_with(".scn.ron") {
                                 let path = path.replace(".scn.ron", "");
                                 println!("{path}");
-                                editor_events.send(EditorEvent::Save(EditorPrefabPath::File(
+                                editor_events.write(EditorEvent::Save(EditorPrefabPath::File(
                                     format!("{}.scn.ron", path),
                                 )));
                             }
@@ -405,7 +424,7 @@ pub fn top_menu(
                     .on_hover_text("Load scene file")
                     .clicked()
                 {
-                    let mut dialog = egui_file::FileDialog::open_file(Some("assets/scenes".into()))
+                    let mut dialog = egui_file::FileDialog::open_file().initial_path("assets/scenes")
                         .show_files_filter(Box::new(|path| {
                             path.to_str().unwrap().ends_with(".scn.ron")
                         }))
@@ -424,7 +443,7 @@ pub fn top_menu(
                                 //remove .scn.ron
                                 path = path.replace(".scn.ron", "");
                                 menu_state.path = path;
-                                editor_events.send(EditorEvent::Load(EditorPrefabPath::File(
+                                editor_events.write(EditorEvent::Load(EditorPrefabPath::File(
                                     format!("{}.scn.ron", menu_state.path.clone()),
                                 )));
                             }
@@ -445,6 +464,25 @@ pub fn top_menu(
                 }
                 // END Load Scene
 
+                // Migrate Scenes
+                let migrate_button = egui::Button::new(to_label("Migrate Scenes", sizing.text))
+                    .min_size(egui::vec2(0.0, bar_height));
+                if ui
+                    .add(migrate_button)
+                    .on_hover_text("Upgrade old scenes in assets/ to this Bevy version. Originals are kept as .bak")
+                    .clicked()
+                {
+                    // Dry run first, so nothing is written until the user confirms
+                    let outcomes = migrate_project(
+                        std::path::Path::new("assets"),
+                        &registry.read(),
+                        &MigrateOptions::default(),
+                        true,
+                    );
+                    menu_state.migrate_preview = Some(outcomes);
+                }
+                // END Migrate Scenes
+
                 // Open GLTF
                 let open_gltf_button = egui::Button::new(to_label("Open GLTF/GLB", sizing.text))
                     .min_size(egui::vec2(0.0, bar_height));
@@ -454,7 +492,7 @@ pub fn top_menu(
                     .clicked()
                 {
                     let mut gltf_dialog =
-                        egui_file::FileDialog::open_file(Some("assets/models".into()))
+                        egui_file::FileDialog::open_file().initial_path("assets/models")
                             .show_files_filter(Box::new(|path| {
                                 path.to_str().unwrap().ends_with(".gltf")
                                     || path.to_str().unwrap().ends_with(".glb")
@@ -471,7 +509,7 @@ pub fn top_menu(
                             if path.starts_with("assets/") {
                                 path = path.replace("assets/", "");
 
-                                editor_events.send(EditorEvent::LoadGltfAsPrefab(path));
+                                editor_events.write(EditorEvent::LoadGltfAsPrefab(path));
                             }
                         }
                     } else {
@@ -498,7 +536,7 @@ pub fn top_menu(
                     .on_hover_text("Open subscene")
                     .clicked()
                 {
-                    let mut filedialog = egui_file::FileDialog::open_file(Some("assets".into()))
+                    let mut filedialog = egui_file::FileDialog::open_file().initial_path("assets")
                         .show_files_filter(Box::new(|path| {
                             path.to_str().unwrap().ends_with(".scn.ron")
                                 || path.to_str().unwrap().ends_with(".gltf")
@@ -524,7 +562,8 @@ pub fn top_menu(
                                     commands.spawn((PrefabBundle::new(&path), PrefabMarker));
                                 } else if path.ends_with(".gltf") || path.ends_with(".glb") {
                                     commands.spawn((
-                                        SpatialBundle::default(),
+                                        Transform::default(),
+                                        Visibility::default(),
                                         GltfPrefab {
                                             path,
                                             scene: "Scene0".into(),
@@ -555,7 +594,7 @@ pub fn top_menu(
                             .show(ctx, |ui| {
                                 ui.vertical_centered_justified(|ui| {
                                     if ui.add(egui::Button::new("Clear all 🗑")).clicked() {
-                                        clear_toast.send(ClearToastMessage::all());
+                                        clear_toast.write(ClearToastMessage::all());
                                     };
                                 });
                                 egui::Grid::new("error_console_log").show(ui, |ui| {
@@ -565,7 +604,7 @@ pub fn top_menu(
                                         ui.label(RichText::new("ERROR").color(ERROR_COLOR));
                                         ui.label(error);
                                         if ui.button("🗙").clicked() {
-                                            clear_toast.send(ClearToastMessage::error(index));
+                                            clear_toast.write(ClearToastMessage::error(index));
                                         }
                                         ui.end_row();
                                     }
@@ -575,7 +614,7 @@ pub fn top_menu(
                                         ui.label(RichText::new("WARN ").color(WARN_COLOR));
                                         ui.label(warning);
                                         if ui.button("🗙").clicked() {
-                                            clear_toast.send(ClearToastMessage::warn(index));
+                                            clear_toast.write(ClearToastMessage::warn(index));
                                         }
                                         ui.end_row();
                                     }
@@ -614,7 +653,7 @@ pub fn top_menu(
                     // Button to start the game
                     let play_button = play_icon(sizing.small_icon.to_size(), "Play");
                     if ui.add(play_button).clicked() {
-                        editor_events.send(EditorEvent::StartGame);
+                        editor_events.write(EditorEvent::StartGame);
                     }
 
                     if !background_tasks.tasks.is_empty() {
@@ -631,13 +670,107 @@ pub fn top_menu(
                 });
             });
         });
+    });
+
+    migrate_window(ctx, &mut menu_state, &registry, &mut toast_writer);
 
     for event in events.read() {
         menu_state.path.clone_from(&event.path);
-        editor_events.send(EditorEvent::Load(EditorPrefabPath::File(format!(
+        editor_events.write(EditorEvent::Load(EditorPrefabPath::File(format!(
             "{}.scn.ron",
             menu_state.path.clone()
         ))));
     }
     events.clear();
+    Ok(())
+}
+
+/// Shows what a project migration would do and runs it once the user confirms.
+fn migrate_window(
+    ctx: &egui::Context,
+    menu_state: &mut MenuToolbarState,
+    registry: &AppTypeRegistry,
+    toasts: &mut MessageWriter<space_shared::toast::ToastMessage>,
+) {
+    use space_shared::toast::{ToastKind, ToastMessage};
+
+    let Some(outcomes) = &menu_state.migrate_preview else {
+        return;
+    };
+    let summary = ProjectSummary::from_outcomes(outcomes);
+    let mut confirm = false;
+    let mut cancel = false;
+
+    egui::Window::new("Migrate Scenes")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label(summary.headline(false));
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                for (path, changes) in &summary.migrated {
+                    ui.label(format!("{}  ({changes} changes)", path.display()));
+                }
+                for (path, reason) in summary.skipped.iter().chain(&summary.failed) {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        format!("{}: {reason}", path.display()),
+                    );
+                }
+                if !summary.unresolved.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label("Unknown types, left exactly as they are in the files:");
+                    for path in &summary.unresolved {
+                        ui.monospace(path);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if !summary.is_up_to_date()
+                    && ui
+                        .button(format!("Migrate {} scenes", summary.migrated.len()))
+                        .on_hover_text("Each original is saved next to it as .bak first")
+                        .clicked()
+                {
+                    confirm = true;
+                }
+                if ui
+                    .button(if summary.is_up_to_date() { "Close" } else { "Cancel" })
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+
+    if cancel {
+        menu_state.migrate_preview = None;
+        return;
+    }
+    if !confirm {
+        return;
+    }
+
+    let done = migrate_project(
+        std::path::Path::new("assets"),
+        &registry.read(),
+        &MigrateOptions::default(),
+        false,
+    );
+    let result = ProjectSummary::from_outcomes(&done);
+    let kind = if result.failed.is_empty() {
+        ToastKind::Success
+    } else {
+        ToastKind::Error
+    };
+    info!("{}", result.headline(true));
+    for (path, error) in &result.failed {
+        error!("Could not migrate {}: {error}", path.display());
+    }
+    toasts.write(ToastMessage::new(&result.headline(true), kind));
+    menu_state.migrate_preview = None;
 }

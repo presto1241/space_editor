@@ -1,8 +1,12 @@
 use std::any::TypeId;
 
 use bevy::{
-    ecs::world::unsafe_world_cell::UnsafeWorldCell, prelude::*, reflect::TypeRegistryArc,
-    scene::serde::SceneDeserializer, utils::HashSet,
+    asset::LoadState,
+    ecs::world::unsafe_world_cell::UnsafeWorldCell,
+    platform::collections::HashSet,
+    prelude::*,
+    reflect::TypeRegistryArc,
+    world_serialization::{serde::WorldDeserializer, WorldFilter},
 };
 use serde::de::DeserializeSeed;
 #[cfg(feature = "editor")]
@@ -23,7 +27,7 @@ impl Plugin for SceneUnpackPlugin {
         app.add_systems(
             OnEnter(SaveState::Save),
             (
-                (prepare_auto_scene, apply_deferred)
+                (prepare_auto_scene, ApplyDeferred)
                     .chain()
                     .before(crate::prelude::serialize_scene),
                 clear_after_save.after(crate::prelude::serialize_scene),
@@ -33,9 +37,9 @@ impl Plugin for SceneUnpackPlugin {
             PostUpdate,
             (
                 decompress_scene,
-                apply_deferred,
+                ApplyDeferred,
                 apply_compressed_scenes,
-                apply_deferred,
+                ApplyDeferred,
             )
                 .chain(),
         );
@@ -92,28 +96,26 @@ pub fn prepare_auto_scene(world: &mut World) {
                 .map(|a| a.type_id())
                 .collect();
 
-            let mut dyn_scene = DynamicSceneBuilder::from_world(cell.world())
-                .allow_all()
-                .with_filter(SceneFilter::Allowlist(HashSet::from_iter(
+            let type_registry_arc: &TypeRegistryArc = &**cell.world().resource::<AppTypeRegistry>();
+            let type_registry = type_registry_arc.read();
+
+            let mut dyn_scene = DynamicWorldBuilder::from_world(cell.world(), &type_registry)
+                .with_component_filter(WorldFilter::Allowlist(HashSet::from_iter(
                     allow_types.iter().cloned(),
                 )));
 
             dyn_scene = recursive_extract(&cell, dyn_scene, *root_entity);
 
             let scene = dyn_scene.build();
-            //let Some(app_registry) = cell.world().get_resource::<AppTypeRegistry>() else {
-            //    continue;
-            //};
-
-            let type_registry_arc: &TypeRegistryArc = &**cell.world().resource::<AppTypeRegistry>();
-            let type_registry = type_registry_arc.read();
             let data = scene.serialize(&type_registry);
+            // Release the registry before we mutate the world below
+            drop(type_registry);
 
             if let Ok(data) = data {
                 info!("serialized sub scene: {:?}", data);
                 cell.world_mut()
                     .entity_mut(*root_entity)
-                    .insert(CollapsedSubScene(data));
+                    .insert(CollapsedSubScene(crate::scene_migrate::Stamp::apply(&data)));
             } else {
                 error!("failed to serialize sub scene: {:?}", data);
             }
@@ -123,15 +125,15 @@ pub fn prepare_auto_scene(world: &mut World) {
 
 unsafe fn recursive_extract<'w>(
     cell: &UnsafeWorldCell,
-    scene: DynamicSceneBuilder<'w>,
+    scene: DynamicWorldBuilder<'w>,
     entity: Entity,
-) -> DynamicSceneBuilder<'w> {
-    if cell.get_entity(entity).is_some() {
+) -> DynamicWorldBuilder<'w> {
+    if cell.get_entity(entity).is_ok() {
         let mut scene = scene.extract_entity(entity);
 
         if let Some(children) = cell.world().entity(entity).get::<Children>() {
             for child_entity in children.iter() {
-                scene = recursive_extract(cell, scene, *child_entity);
+                scene = recursive_extract(cell, scene, child_entity);
             }
         }
         scene
@@ -141,21 +143,37 @@ unsafe fn recursive_extract<'w>(
 }
 
 #[derive(Component, Deref, DerefMut)]
-pub struct DecompressedScene(pub Scene);
+pub struct DecompressedScene(pub WorldAsset);
 
 fn decompress_scene(
     mut commands: Commands,
     roots: Query<(Entity, &CollapsedSubScene)>,
     type_registry: Res<AppTypeRegistry>,
-    #[cfg(feature = "editor")] mut toast: EventWriter<ToastMessage>,
+    asset_server: Res<AssetServer>,
+    #[cfg(feature = "editor")] mut toast: MessageWriter<ToastMessage>,
 ) {
     for (root_entity, root) in roots.iter() {
-        let scene_deserializer = SceneDeserializer {
+        // Handles inside the stored scene are loaded through the asset server
+        let mut loader = asset_server.clone();
+        let scene_deserializer = WorldDeserializer {
             type_registry: &type_registry.read(),
+            load_from_path: &mut loader,
         };
-        let Ok(mut deserializer) = ron::de::Deserializer::from_str(root.0.as_str()) else {
+        // Sub scenes saved by an older version are migrated like any other scene
+        let upgraded = crate::scene_migrate::upgrade_scene(
+            root.0.as_str(),
+            &type_registry.read(),
+            &crate::scene_migrate::MigrateOptions {
+                unresolved: crate::scene_migrate::UnresolvedPolicy::Drop,
+            },
+        );
+        let text = match &upgraded {
+            Ok(upgrade) => upgrade.text.as_ref(),
+            Err(_) => root.0.as_str(),
+        };
+        let Ok(mut deserializer) = ron::de::Deserializer::from_str(text) else {
             #[cfg(feature = "editor")]
-            toast.send(ToastMessage::new(
+            toast.write(ToastMessage::new(
                 "Failed create Deserializer for sub scene",
                 space_shared::toast::ToastKind::Error,
             ));
@@ -163,16 +181,16 @@ fn decompress_scene(
         };
         let Ok(dyn_scene) = scene_deserializer.deserialize(&mut deserializer) else {
             #[cfg(feature = "editor")]
-            toast.send(ToastMessage::new(
+            toast.write(ToastMessage::new(
                 "Failed to deserialize sub scene",
                 space_shared::toast::ToastKind::Error,
             ));
             continue;
         };
 
-        let Ok(scene) = Scene::from_dynamic_scene(&dyn_scene, &type_registry) else {
+        let Ok(scene) = WorldAsset::from_dynamic_world(&dyn_scene, &type_registry.read()) else {
             #[cfg(feature = "editor")]
-            toast.send(ToastMessage::new(
+            toast.write(ToastMessage::new(
                 "Decompress scene does not exist",
                 space_shared::toast::ToastKind::Error,
             ));
@@ -188,13 +206,13 @@ fn decompress_scene(
 
 fn apply_compressed_scenes(
     mut commands: Commands,
-    mut roots: Query<(Entity, &mut DecompressedScene, &Handle<Scene>, &Children)>,
+    mut roots: Query<(Entity, &mut DecompressedScene, &WorldAssetRoot, &Children)>,
     child_tree: Query<(Entity, Option<&Children>, Option<&ChildPath>)>,
     editor_registry: Res<EditorRegistry>,
     asset_server: Res<AssetServer>,
 ) {
     for (root_entity, mut scene, base_scene, children) in roots.iter_mut() {
-        if asset_server.load_state(base_scene) != bevy::asset::LoadState::Loaded {
+        if !matches!(asset_server.load_state(&base_scene.0), LoadState::Loaded) {
             continue;
         }
 
@@ -204,8 +222,8 @@ fn apply_compressed_scenes(
             let sub_entities = child_tree.get(entity).unwrap();
             if let Some(children) = sub_entities.1 {
                 for child in children.iter() {
-                    stack.push(*child);
-                    all_sub_entities.insert(*child);
+                    stack.push(child);
+                    all_sub_entities.insert(child);
                 }
             }
         }
@@ -242,7 +260,7 @@ fn apply_compressed_scenes(
                     }
                 }
 
-                if let Some(mut cmds) = commands.get_entity(target_entity) {
+                if let Ok(mut cmds) = commands.get_entity(target_entity) {
                     if all_sub_entities.contains(&target_entity) {
                         all_sub_entities.remove(&target_entity);
                     }
@@ -259,7 +277,7 @@ fn apply_compressed_scenes(
 
         //Destroy not stored entity
         for entity in all_sub_entities.iter() {
-            commands.entity(*entity).despawn_recursive();
+            commands.entity(*entity).despawn();
         }
 
         commands.entity(root_entity).remove::<DecompressedScene>();
@@ -302,10 +320,10 @@ mod tests {
             MinimalPlugins,
             AssetPlugin::default(),
             ImagePlugin::default(),
-            bevy::scene::ScenePlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
             crate::prelude::EditorRegistryPlugin {},
         ))
-        .add_event::<ToastMessage>()
+        .add_message::<ToastMessage>()
         .init_resource::<space_shared::PrefabMemoryCache>()
         .editor_registry::<Name>()
         .editor_registry::<space_shared::PrefabMarker>();
@@ -316,9 +334,9 @@ mod tests {
         app.add_systems(Update, decompress_scene);
         app.update();
 
-        let events = app.world().resource::<Events<ToastMessage>>();
+        let events = app.world().resource::<Messages<ToastMessage>>();
 
-        let mut iter = events.get_reader();
+        let mut iter = events.get_cursor();
         let iter = iter.read(events);
         iter.for_each(|e| assert_eq!(e.text, "Failed to deserialize sub scene"));
     }

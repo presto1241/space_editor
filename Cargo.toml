@@ -42,7 +42,7 @@ repository = "https://github.com/rewin123/space_editor"
 homepage = "https://github.com/rewin123/space_editor"
 
 [workspace.dependencies]
-bevy = "0.14.2"
+bevy = "0.20.1"
 
 # Editor Crates
 space_prefab = { version = "0.6.0", path = "crates/prefab" }
@@ -55,24 +55,20 @@ space_editor_tabs = { version = "0.6.0", path = "crates/editor_tabs" }
 
 # Crates inner libraries
 anyhow = "1.0"
-bevy_asset_loader = "0.21"
-bevy_debug_grid = "0.6"
-bevy_egui = "0.29"
-bevy-inspector-egui = { version = "0.25", features = [
+bevy_asset_loader = "0.28"
+bevy_egui = "0.43"
+bevy-inspector-egui = { version = "0.38", features = [
     "bevy_pbr",
     "highlight_changes",
 ] }
-bevy_mod_billboard = { version = "0.7.0" }
-bevy_mod_picking = { version = "0.20.1", default-features = false, features = ["backend_raycast",  "selection",] }
-bevy_panorbit_camera = { version = "0.19", default-features = false }
-bevy-scene-hook = {git = "https://github.com/stargazing-dino/bevy-scene-hook.git", branch= "update-14.0"}
+bevy_panorbit_camera = { version = "0.36", default-features = false }
 convert_case = "0.6"
-egui_dock = "0.13"
-egui_extras = { version = "0.28.1", features = ["all_loaders"] }
-egui_file = "0.18"
-transform-gizmo-egui = "0.3.0"
-transform-gizmo-bevy = "0.3.0"
-egui-toast = "0.14.0"
+egui_dock = "0.21"
+egui_extras = { version = "0.36", features = ["all_loaders"] }
+egui_file = "0.28"
+transform-gizmo-egui = "0.11"
+transform-gizmo-bevy = { version = "0.11.0", path = "crates/transform_gizmo_bevy" }
+egui-toast = "0.22"
 image = {version = "0.25.1", feature = ["png"] }
 pretty-type-name = "1"
 rand = "*"

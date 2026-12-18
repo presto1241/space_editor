@@ -123,6 +123,7 @@ impl ColorMaterialPrefab {
         ColorMaterial {
             color: self.color,
             texture,
+            ..default()
         }
     }
 }
@@ -240,7 +241,7 @@ mod tests {
         .add_systems(
             Update,
             |server: Res<AssetServer>, query: Query<&MaterialPrefab>| {
-                let material = query.single();
+                let material = query.single().unwrap();
                 let material = material.to_material(&server);
                 assert_eq!(material.base_color, Color::linear_rgb(1.0, 1.0, 1.0));
                 assert_eq!(material.emissive, Color::BLACK.into());

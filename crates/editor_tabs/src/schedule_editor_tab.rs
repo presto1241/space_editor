@@ -1,4 +1,4 @@
-use bevy::{prelude::*, utils::HashMap};
+use bevy::{platform::collections::HashMap, prelude::*};
 use bevy_egui::egui;
 
 use crate::{tab_name::TabNameHolder, EditorTab};
@@ -13,11 +13,15 @@ pub struct ScheduleEditorTab {
 
 impl EditorTab for ScheduleEditorTab {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut Commands, world: &mut World) {
-        let inner_ui = ui.child_ui(ui.max_rect(), *ui.layout(), None);
-        world.insert_non_send_resource(EditorUiRef(inner_ui));
+        let inner_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(ui.max_rect())
+                .layout(*ui.layout()),
+        );
+        world.insert_non_send(EditorUiRef(inner_ui));
 
         self.schedule.run(world);
-        world.remove_non_send_resource::<EditorUiRef>();
+        world.remove_non_send::<EditorUiRef>();
     }
 
     fn tab_name(&self) -> TabNameHolder {

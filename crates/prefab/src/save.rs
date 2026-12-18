@@ -1,8 +1,9 @@
 use bevy::{
     ecs::{entity::MapEntities, reflect::ReflectMapEntities},
+    platform::collections::HashSet,
     prelude::*,
     tasks::IoTaskPool,
-    utils::HashSet,
+    world_serialization::WorldFilter,
 };
 use space_shared::{EditorPrefabPath, PrefabMarker, PrefabMemoryCache};
 use std::{any::TypeId, fs, io::Write};
@@ -27,7 +28,7 @@ impl MapEntities for ChildrenPrefab {
         self.0 = self
             .0
             .iter()
-            .map(|e| entity_mapper.map_entity(*e))
+            .map(|e| entity_mapper.get_mapped(*e))
             .collect();
     }
 }
@@ -53,7 +54,7 @@ impl Plugin for SavePrefabPlugin {
             OnEnter(SaveState::Save),
             (
                 prepare_children,
-                apply_deferred,
+                ApplyDeferred,
                 serialize_scene,
                 delete_prepared_children,
             )
@@ -99,7 +100,7 @@ fn delete_prepared_children(mut commands: Commands, query: Query<Entity, With<Ch
 pub fn serialize_scene(world: &mut World) {
     let Some(config) = world.get_resource::<SaveConfig>().cloned() else {
         #[cfg(feature = "editor")]
-        world.send_event(space_shared::toast::ToastMessage::new(
+        world.write_message(space_shared::toast::ToastMessage::new(
             "Save config resource not initialized",
             space_shared::toast::ToastKind::Error,
         ));
@@ -113,7 +114,7 @@ pub fn serialize_scene(world: &mut World) {
 
     if entities.is_empty() {
         #[cfg(feature = "editor")]
-        world.send_event(space_shared::toast::ToastMessage::new(
+        world.write_message(space_shared::toast::ToastMessage::new(
             "Saving empty scene",
             space_shared::toast::ToastKind::Warning,
         ));
@@ -122,7 +123,7 @@ pub fn serialize_scene(world: &mut World) {
 
     let Some(registry) = world.get_resource::<EditorRegistry>().cloned() else {
         #[cfg(feature = "editor")]
-        world.send_event(space_shared::toast::ToastMessage::new(
+        world.write_message(space_shared::toast::ToastMessage::new(
             "Editor Registry not initialized",
             space_shared::toast::ToastKind::Error,
         ));
@@ -136,18 +137,9 @@ pub fn serialize_scene(world: &mut World) {
         .map(|a| a.type_info().type_id())
         .collect();
 
-    let mut builder = DynamicSceneBuilder::from_world(world);
-    builder = builder
-        .allow_all()
-        .with_filter(SceneFilter::Allowlist(HashSet::from_iter(
-            allow_types.iter().cloned(),
-        )))
-        .extract_entities(entities.iter().copied());
-    let scene = builder.build();
-
-    let Some(app_registry) = world.get_resource::<AppTypeRegistry>() else {
+    let Some(app_registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
         #[cfg(feature = "editor")]
-        world.send_event(space_shared::toast::ToastMessage::new(
+        world.write_message(space_shared::toast::ToastMessage::new(
             "App Registry not initialized",
             space_shared::toast::ToastKind::Error,
         ));
@@ -155,9 +147,20 @@ pub fn serialize_scene(world: &mut World) {
         return;
     };
 
-    let res = scene.serialize(&app_registry.read());
+    let type_registry = app_registry.read();
+    let scene = DynamicWorldBuilder::from_world(world, &type_registry)
+        .with_component_filter(WorldFilter::Allowlist(HashSet::from_iter(
+            allow_types.iter().cloned(),
+        )))
+        .extract_entities(entities.iter().copied())
+        .build();
+
+    let res = scene.serialize(&type_registry);
+    drop(type_registry);
 
     if let Ok(str) = res {
+        // Tells the loader this scene needs no migration
+        let str = crate::scene_migrate::Stamp::apply(&str);
         // Write the scene RON data to file
         let path = config.path;
         if let Some(path) = path {
@@ -180,7 +183,7 @@ pub fn serialize_scene(world: &mut World) {
                 }
                 EditorPrefabPath::MemoryCache => {
                     let handle = world
-                        .get_resource_mut::<Assets<DynamicScene>>()
+                        .get_resource_mut::<Assets<DynamicWorld>>()
                         .map(|mut assets| assets.add(scene));
                     if let Some(mut cache) = world.get_resource_mut::<PrefabMemoryCache>() {
                         cache.scene = handle;
@@ -193,7 +196,7 @@ pub fn serialize_scene(world: &mut World) {
         #[cfg(not(tarpaulin_include))]
         let err = format!("failed to serialize prefab: {:?}", e);
         #[cfg(feature = "editor")]
-        world.send_event(space_shared::toast::ToastMessage::new(
+        world.write_message(space_shared::toast::ToastMessage::new(
             &err,
             space_shared::toast::ToastKind::Error,
         ));
@@ -221,7 +224,8 @@ mod tests {
             MinimalPlugins,
             AssetPlugin::default(),
             ImagePlugin::default(),
-            bevy::scene::ScenePlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::state::app::StatesPlugin,
             EditorRegistryPlugin {},
             SaveResourcesPrefabPlugin {},
         ))
@@ -252,6 +256,12 @@ mod tests {
 
         assert!(contents.contains("my_name"));
         assert!(contents.contains("space_shared::PrefabMarker"));
+
+        // Saved scenes carry the stamp, so the loader knows they need no migration
+        assert_eq!(
+            crate::scene_migrate::Stamp::verdict_for(&contents),
+            crate::scene_migrate::Verdict::Current
+        );
     }
 
     #[test]
@@ -260,12 +270,12 @@ mod tests {
             path: Some(EditorPrefabPath::MemoryCache),
         };
         let mut app = App::new();
-        app.add_plugins(MinimalPlugins);
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin));
         app.init_state::<SaveState>();
         app.add_plugins((
             AssetPlugin::default(),
             ImagePlugin::default(),
-            bevy::scene::ScenePlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
             EditorRegistryPlugin {},
             SaveResourcesPrefabPlugin {},
         ))
@@ -338,7 +348,7 @@ mod tests {
         world.spawn(PrefabMarker).add_child(child);
 
         let mut query = world.query::<&Children>();
-        let children = query.single(&world);
+        let children = query.single(&world).unwrap();
         let prefab = ChildrenPrefab::from_children(children);
 
         assert_eq!(prefab.0.len(), 1);
@@ -354,11 +364,12 @@ mod tests {
             MinimalPlugins,
             AssetPlugin::default(),
             ImagePlugin::default(),
-            bevy::scene::ScenePlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::state::app::StatesPlugin,
             EditorRegistryPlugin {},
             SaveResourcesPrefabPlugin {},
         ))
-        .add_event::<space_shared::toast::ToastMessage>()
+        .add_message::<space_shared::toast::ToastMessage>()
         .insert_resource(save_config)
         .init_resource::<PrefabMemoryCache>();
 
@@ -367,9 +378,9 @@ mod tests {
         serialize_scene(&mut app.world_mut());
         let events = app
             .world_mut()
-            .resource::<Events<space_shared::toast::ToastMessage>>();
+            .resource::<Messages<space_shared::toast::ToastMessage>>();
 
-        let mut iter = events.get_reader();
+        let mut iter = events.get_cursor();
         let iter = iter.read(events);
         iter.for_each(|e| assert_eq!(e.text, "Saving empty scene"));
     }
