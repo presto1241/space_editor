@@ -3,7 +3,7 @@
 
 use bevy::prelude::*;
 use bevy::reflect::{GetTypeRegistration, Typed};
-use bevy::platform::collections::HashMap;
+use bevy::platform::collections::{HashMap, HashSet};
 
 use space_editor_tabs::EditorFocus;
 #[cfg(feature = "persistence_editor")]
@@ -253,18 +253,30 @@ fn hotkey_mapper<T>(
     mut hotkeys: ResMut<ButtonInput<T>>,
     input: Res<ButtonInput<KeyCode>>,
     focus: Res<EditorFocus>,
+    // Chords that began while input was blocked, ignored until they are let go
+    mut suppressed: Local<HashSet<T>>,
 ) where
     T: Hotkey,
 {
     hotkeys.clear();
     for (key, binding) in bindings.bindings.iter() {
-        let active = focus.accepts_hotkeys() && key.context().is_active(&focus);
-        let pressed = active && chord_pressed(binding, &input);
-        if pressed {
-            hotkeys.press(*key);
-        } else {
+        if !chord_pressed(binding, &input) {
+            suppressed.remove(key);
             hotkeys.release(*key);
+            continue;
         }
+
+        let active = focus.accepts_hotkeys() && key.context().is_active(&focus);
+
+        // A key that closed a popup must not fire once the popup is gone
+        if !active {
+            suppressed.insert(*key);
+        }
+        if suppressed.contains(key) {
+            hotkeys.release(*key);
+            continue;
+        }
+        hotkeys.press(*key);
     }
 }
 
@@ -370,6 +382,72 @@ mod tests {
             bevy_egui::egui::Id::new("window"),
         ));
         assert!(!fires_with(focus));
+    }
+
+    /// Builds an app with hotkey A bound to the A key and runs one frame.
+    fn hotkey_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(InputPlugin);
+        app.editor_hotkey(TestKey::A, vec![KeyCode::KeyA]);
+        app.update();
+        app
+    }
+
+    fn hotkey_state(app: &App) -> (bool, bool) {
+        let input = app.world().resource::<ButtonInput<TestKey>>();
+        (input.pressed(TestKey::A), input.just_pressed(TestKey::A))
+    }
+
+    #[test]
+    fn key_held_through_a_popup_closing_does_not_fire() {
+        let mut app = hotkey_app();
+        app.world_mut().resource_mut::<EditorFocus>().popup_open = true;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert_eq!(hotkey_state(&app), (false, false));
+
+        // The popup closes while the key is still down
+        app.world_mut().resource_mut::<EditorFocus>().popup_open = false;
+        app.update();
+        assert_eq!(hotkey_state(&app), (false, false));
+    }
+
+    #[test]
+    fn suppressed_key_fires_again_after_a_fresh_press() {
+        let mut app = hotkey_app();
+        app.world_mut().resource_mut::<EditorFocus>().popup_open = true;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        app.world_mut().resource_mut::<EditorFocus>().popup_open = false;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyA);
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert_eq!(hotkey_state(&app), (true, true));
+    }
+
+    #[test]
+    fn key_held_when_input_is_blocked_stops_firing() {
+        let mut app = hotkey_app();
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert_eq!(hotkey_state(&app), (true, true));
+
+        app.world_mut().resource_mut::<EditorFocus>().popup_open = true;
+        app.update();
+        assert_eq!(hotkey_state(&app), (false, false));
     }
 
     #[test]
