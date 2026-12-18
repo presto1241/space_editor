@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use bevy::{ecs::system::EntityCommands, render::view::DebandDither};
 
 use space_prefab::{component::*, ext::*};
 use space_shared::{LightAreaToggle, PrefabMarker};
+use space_undo::{AddedEntity, NewChange};
 
 /// Resource with bundles to spawn
 #[derive(Resource, Default)]
@@ -52,6 +53,19 @@ impl EditorBundleUntyped {
         (self.data)(&mut cmds);
         cmds.insert(PrefabMarker);
         cmds.id()
+    }
+
+    /// Spawn like `spawn`, and record the new entity so it can be undone.
+    pub fn spawn_tracked(
+        &self,
+        commands: &mut Commands,
+        changes: &mut MessageWriter<NewChange>,
+    ) -> Entity {
+        let entity = self.spawn(commands);
+        changes.write(NewChange {
+            change: Arc::new(AddedEntity { entity }),
+        });
+        entity
     }
 }
 

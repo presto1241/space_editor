@@ -9,6 +9,9 @@ pub mod asset_inspector;
 /// This module contains logic for menu toolbars
 pub mod menu_toolbars;
 
+/// Reusable file picker that keeps browsing inside assets/
+pub mod file_dialog_slot;
+
 /// This module contains UI logic for undo/redo functionality
 pub mod change_chain;
 

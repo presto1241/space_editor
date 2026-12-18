@@ -15,7 +15,7 @@ use space_shared::*;
 use space_editor_tabs::prelude::*;
 
 use crate::{
-    colors::WARN_COLOR, editor_tab_name::EditorTabName, ui_components::bundle_menus,
+    colors::WARN_COLOR, editor_tab_name::EditorTabName, ui_components::BundlePicker,
     ui_registration::BundleReg,
 };
 
@@ -468,17 +468,8 @@ fn hierarchy_empty_context(
         ui.label("Deselect All");
     }
 
-    // Show bundle menu
-    let mut picked = None;
-    ui.menu_button("Add Bundle", |ui| {
-        picked = bundle_menus(ui, bundles);
-    });
-
-    if let Some(bundle) = picked {
-        let entity = bundle.spawn(commands);
-        changes.write(NewChange {
-            change: Arc::new(AddedEntity { entity }),
-        });
+    if let Some(bundle) = BundlePicker::new(bundles).submenu(ui) {
+        bundle.spawn_tracked(commands, changes);
     }
 }
 
@@ -542,25 +533,13 @@ fn hierarchy_entity_context(
         }
     }
 
-    // Show bundle menu
-    //let picked = bundle_menus(ui, bundles);
-
-    let mut picked = None;
-    ui.menu_button("Add Bundle", |ui| {
-        picked = bundle_menus(ui, bundles);
-    });
-
-    if let Some(bundle) = picked {
+    if let Some(bundle) = BundlePicker::new(bundles).submenu(ui) {
         for target in selected.iter() {
-            let bundle = bundle.spawn(commands);
-            commands.entity(target).add_child(bundle);
-
-            changes.write(NewChange {
-                change: Arc::new(AddedEntity { entity: bundle }),
-            });
+            let spawned = bundle.spawn_tracked(commands, changes);
+            commands.entity(target).add_child(spawned);
 
             commands.entity(target).remove::<Selected>();
-            commands.entity(bundle).insert(Selected);
+            commands.entity(spawned).insert(Selected);
         }
         ui.close();
     }

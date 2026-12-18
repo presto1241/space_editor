@@ -2,33 +2,32 @@ use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy_egui::{
-    egui::{Align, Align2, Margin, Pos2, Stroke, Widget},
+    egui::{Align, Align2, Margin, Pos2, Widget},
     *,
 };
 use bevy_panorbit_camera::PanOrbitCamera;
-use egui_dock::egui::RichText;
 use space_editor_core::{
     prelude::*,
     toast::{ClearToastMessage, ToastStorage},
 };
 use space_editor_tabs::prelude::*;
-use space_prefab::{
-    component::GltfPrefab,
-    load::PrefabBundle,
-    plugins::PrefabPlugin,
-    scene_migrate::{
-        project::{migrate_project, FileOutcome, ProjectSummary},
-        MigrateOptions,
-    },
-};
-use space_shared::{ext::egui_file, *};
+use space_prefab::{component::GltfPrefab, load::PrefabBundle, plugins::PrefabPlugin};
+use space_shared::*;
 use space_undo::{AddedEntity, NewChange, RemovedEntity};
 
 use crate::{
-    ShowEditorUi, hierarchy::{HierarchyQueryIter, HierarchyTabState}, icons::{add_bundle_icon, add_entity_icon, delete_entity_icon, play_icon, prefab_icon}, sizing::{to_colored_richtext, to_richtext}, ui_registration::{BundleReg, EditorBundleUntyped},
+    ShowEditorUi, hierarchy::{HierarchyQueryIter, HierarchyTabState}, icons::{add_bundle_icon, add_entity_icon, delete_entity_icon, play_icon}, sizing::to_richtext, ui_registration::BundleReg,
 };
 
-use crate::{colors::*, sizing::Sizing};
+use crate::{colors::*, sizing::Sizing, ui_components::BundlePicker};
+
+mod file_menu;
+mod migrate_window;
+mod toast_console;
+
+use file_menu::{FileMenu, FileMenuAction};
+use migrate_window::{preview_migration, run_migration, MigrateWindow, MigrateWindowAction};
+use toast_console::ToastConsole;
 
 /// Plugin to activate bottom menu in editor UI
 pub struct BottomMenuPlugin;
@@ -149,17 +148,34 @@ fn in_game_menu(
     Ok(())
 }
 
+/// Menu bar state: its widgets and the scene that is open.
 #[derive(Resource, Default)]
 pub struct MenuToolbarState {
-    pub file_dialog: Option<egui_file::FileDialog>,
-    pub gltf_dialog: Option<egui_file::FileDialog>,
-    pub save_dialog: Option<egui_file::FileDialog>,
-    pub load_dialog: Option<egui_file::FileDialog>,
-    pub subscene_dialog: Option<egui_file::FileDialog>,
-    show_toasts: bool,
+    pub file_menu: FileMenu,
+    pub migrate_window: MigrateWindow,
+    pub toast_console: ToastConsole,
+    /// Name of the current scene below assets/, without `.scn.ron`.
     pub path: String,
-    /// Dry run results waiting for the user to confirm migrating the project's scenes.
-    pub migrate_preview: Option<Vec<FileOutcome>>,
+}
+
+/// Size values the menu bar widgets share.
+#[derive(Clone, Copy)]
+pub struct BarMetrics {
+    pub height: f32,
+    pub text: f32,
+}
+
+impl BarMetrics {
+    /// Draws a text button as tall as the bar. True when it was clicked.
+    pub fn button(&self, ui: &mut egui::Ui, label: &str, hover: Option<&str>) -> bool {
+        let button = egui::Button::new(to_label(label, self.text))
+            .min_size(egui::vec2(0.0, self.height));
+        let mut response = ui.add(button);
+        if let Some(hover) = hover {
+            response = response.on_hover_text(hover);
+        }
+        response.clicked()
+    }
 }
 
 pub fn bottom_menu(
@@ -246,32 +262,14 @@ pub fn bottom_menu(
                         .show(ctx, |ui| {
                             egui::MenuBar::new().ui(ui, |ui| {
                                 ui.spacing();
-                                for (category_name, category_bundle) in ui_reg.bundles.iter() {
-                                    ui.menu_button(category_name, |ui| {
-                                        let mut categories_vec: Vec<(
-                                            &String,
-                                            &EditorBundleUntyped,
-                                        )> = category_bundle.iter().collect();
-                                        categories_vec.sort_by(|a, b| a.0.cmp(b.0));
-
-                                        for (name, dyn_bundle) in categories_vec {
-                                            let button = egui::Button::new(name).ui(ui);
-                                            if button.clicked() {
-                                                let entity = dyn_bundle.spawn(&mut commands);
-                                                if let Ok(pan_cam) = q_pan_cam.single() {
-                                                    commands.entity(entity).insert(
-                                                        Transform::from_translation(
-                                                            pan_cam.focus,
-                                                        ),
-                                                    );
-                                                }
-                                                changes.write(NewChange {
-                                                    change: Arc::new(AddedEntity { entity }),
-                                                });
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(32.);
+                                let picked = BundlePicker::new(&ui_reg).category_gap(32.).ui(ui);
+                                if let Some(bundle) = picked {
+                                    let entity = bundle.spawn_tracked(&mut commands, &mut changes);
+                                    if let Ok(pan_cam) = q_pan_cam.single() {
+                                        commands
+                                            .entity(entity)
+                                            .insert(Transform::from_translation(pan_cam.focus));
+                                    }
                                 }
                                 if ui.button("🗙").clicked() {
                                     state.show_spawnable_bundles = !state.show_spawnable_bundles;
@@ -326,329 +324,28 @@ pub fn top_menu(
                 stl.spacing.button_padding = egui::Vec2::new(4., 2.);
                 //stl.spacing.button = egui::Vec2::ZERO;
 
-                // Open Assets Folder
-                // 📂 Original
-                let open_button = egui::Button::new(to_label("File", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui.add(open_button).clicked() {
-                    let mut dialog = egui_file::FileDialog::open_file().initial_path("assets/")
-                        .show_files_filter(Box::new(|path| {
-                            path.to_str().unwrap().ends_with(".scn.ron")
-                        }))
-                        .title("File Explorer (Scene/Bundle) (*.scn.ron)");
-                    dialog.open();
-                    menu_state.file_dialog = Some(dialog);
-                }
-
-                if let Some(dialog) = &mut menu_state.file_dialog {
-                    if dialog.show(ctx).selected() {
-                        if let Some(file) = dialog.path() {
-                            let mut path = file.to_str().unwrap().to_string();
-                            //remove assets/ from path
-                            if path.starts_with("assets/") {
-                                path = path.replace("assets/", "");
-                                //remove .scn.ron
-                                path = path.replace(".scn.ron", "");
-                                menu_state.path = path;
-                                editor_events.write(EditorEvent::Load(EditorPrefabPath::File(
-                                    format!("{}.scn.ron", menu_state.path.clone()),
-                                )));
-                            }
-                        }
-                    } else {
-                        let mut need_move_to_default_dir = false;
-                        if let Some(path) = dialog.directory().to_str() {
-                            if !path.contains("assets") {
-                                need_move_to_default_dir = true;
-                            }
-                        } else {
-                            need_move_to_default_dir = true;
-                        }
-                        if need_move_to_default_dir {
-                            dialog.set_path("assets/");
-                        }
-                    }
-                }
-                // END Open Assets Folder
-                // 💾 Original
-                // Save file
-                let file_button = egui::Button::new(to_label("Save", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui
-                    .add(file_button)
-                    .on_hover_text("Save current scene")
-                    .clicked()
-                {
-                    let mut save_dialog =
-                        egui_file::FileDialog::save_file().initial_path("./assets/scenes")
-                            .default_filename("Scene0.scn.ron")
-                            .title("Save Scene");
-                    save_dialog.open();
-                    menu_state.save_dialog = Some(save_dialog);
-                }
-
-                if let Some(save_dialog) = &mut menu_state.save_dialog {
-                    if save_dialog.show(ctx).selected() {
-                        if let Some(file) = save_dialog.path() {
-                            let path = file.to_str().unwrap().to_string();
-                            //remove assets/ from path
-                            if path.ends_with(".scn.ron") {
-                                let path = path.replace(".scn.ron", "");
-                                println!("{path}");
-                                editor_events.write(EditorEvent::Save(EditorPrefabPath::File(
-                                    format!("{}.scn.ron", path),
-                                )));
-                            }
-                        }
-                    } else {
-                        let mut need_move_to_default_dir = false;
-                        if let Some(path) = save_dialog.directory().to_str() {
-                            if !path.contains("assets") {
-                                need_move_to_default_dir = true;
-                            }
-                        } else {
-                            need_move_to_default_dir = true;
-                        }
-                        if need_move_to_default_dir {
-                            save_dialog.set_path("assets/");
-                        }
-                    }
-                }
-                // End Save File
-                // 📤 Original
-                // Load Scene
-                let load_button = egui::Button::new(to_label("Load Scene", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui
-                    .add(load_button)
-                    .on_hover_text("Load scene file")
-                    .clicked()
-                {
-                    let mut dialog = egui_file::FileDialog::open_file().initial_path("assets/scenes")
-                        .show_files_filter(Box::new(|path| {
-                            path.to_str().unwrap().ends_with(".scn.ron")
-                        }))
-                        .title("Load Scene (*.scn.ron)");
-                    dialog.open();
-                    menu_state.load_dialog = Some(dialog);
-                }
-
-                if let Some(dialog) = &mut menu_state.load_dialog {
-                    if dialog.show(ctx).selected() {
-                        if let Some(file) = dialog.path() {
-                            let mut path = file.to_str().unwrap().to_string();
-                            //remove assets/ from path
-                            if path.starts_with("assets/") {
-                                path = path.replace("assets/", "");
-                                //remove .scn.ron
-                                path = path.replace(".scn.ron", "");
-                                menu_state.path = path;
-                                editor_events.write(EditorEvent::Load(EditorPrefabPath::File(
-                                    format!("{}.scn.ron", menu_state.path.clone()),
-                                )));
-                            }
-                        }
-                    } else {
-                        let mut need_move_to_default_dir = false;
-                        if let Some(path) = dialog.directory().to_str() {
-                            if !path.contains("assets") {
-                                need_move_to_default_dir = true;
-                            }
-                        } else {
-                            need_move_to_default_dir = true;
-                        }
-                        if need_move_to_default_dir {
-                            dialog.set_path("assets/");
-                        }
-                    }
-                }
-                // END Load Scene
-
-                // Migrate Scenes
-                let migrate_button = egui::Button::new(to_label("Migrate Scenes", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui
-                    .add(migrate_button)
-                    .on_hover_text("Upgrade old scenes in assets/ to this Bevy version. Originals are kept as .bak")
-                    .clicked()
-                {
-                    // Dry run first, so nothing is written until the user confirms
-                    let outcomes = migrate_project(
-                        std::path::Path::new("assets"),
-                        &registry.read(),
-                        &MigrateOptions::default(),
-                        true,
+                let metrics = BarMetrics {
+                    height: bar_height,
+                    text: sizing.text,
+                };
+                let ctx_ref: &egui::Context = ctx;
+                for action in menu_state.file_menu.ui(ui, ctx_ref, &metrics) {
+                    apply_file_action(
+                        action,
+                        &mut menu_state,
+                        &mut commands,
+                        &mut editor_events,
+                        &registry,
                     );
-                    menu_state.migrate_preview = Some(outcomes);
-                }
-                // END Migrate Scenes
-
-                // Open GLTF
-                let open_gltf_button = egui::Button::new(to_label("Open GLTF/GLB", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui
-                    .add(open_gltf_button)
-                    .on_hover_text("Open GLTF/GLB as prefab")
-                    .clicked()
-                {
-                    let mut gltf_dialog =
-                        egui_file::FileDialog::open_file().initial_path("assets/models")
-                            .show_files_filter(Box::new(|path| {
-                                path.to_str().unwrap().ends_with(".gltf")
-                                    || path.to_str().unwrap().ends_with(".glb")
-                            }))
-                            .title("Opens GLTF as Prefab");
-                    gltf_dialog.open();
-                    menu_state.gltf_dialog = Some(gltf_dialog);
-                }
-
-                if let Some(gltf_dialog) = &mut menu_state.gltf_dialog {
-                    if gltf_dialog.show(ctx).selected() {
-                        if let Some(file) = gltf_dialog.path() {
-                            let mut path = file.to_str().unwrap().to_string();
-                            if path.starts_with("assets/") {
-                                path = path.replace("assets/", "");
-
-                                editor_events.write(EditorEvent::LoadGltfAsPrefab(path));
-                            }
-                        }
-                    } else {
-                        let mut need_move_to_default_dir = false;
-                        if let Some(path) = gltf_dialog.directory().to_str() {
-                            if !path.contains("assets") {
-                                need_move_to_default_dir = true;
-                            }
-                        } else {
-                            need_move_to_default_dir = true;
-                        }
-                        if need_move_to_default_dir {
-                            gltf_dialog.set_path("assets/");
-                        }
-                    }
-                }
-                // End Open GLTF
-                // 📦 Original
-                //Open subscene
-                let subscene_button = egui::Button::new(to_label("Open Subscene", sizing.text))
-                    .min_size(egui::vec2(0.0, bar_height));
-                if ui
-                    .add(subscene_button)
-                    .on_hover_text("Open subscene")
-                    .clicked()
-                {
-                    let mut filedialog = egui_file::FileDialog::open_file().initial_path("assets")
-                        .show_files_filter(Box::new(|path| {
-                            path.to_str().unwrap().ends_with(".scn.ron")
-                                || path.to_str().unwrap().ends_with(".gltf")
-                                || path.to_str().unwrap().ends_with(".glb")
-                        }))
-                        .title("Open Subscene (.scn.ron, .gltf, .glb)");
-                    filedialog.open();
-
-                    menu_state.subscene_dialog = Some(filedialog);
-                }
-
-                if let Some(subscene_dialog) = &mut menu_state.subscene_dialog {
-                    if subscene_dialog.show(ctx).selected() {
-                        if let Some(file) = subscene_dialog.path() {
-                            let mut path = file.to_str().unwrap().to_string();
-                            info!("path: {}", path);
-                            if path.starts_with("assets") {
-                                path = path.replace("assets", "");
-                                path = path.trim_start_matches('\\').to_string();
-                                path = path.trim_start_matches('/').to_string();
-
-                                if path.ends_with(".scn.ron") {
-                                    commands.spawn((PrefabBundle::new(&path), PrefabMarker));
-                                } else if path.ends_with(".gltf") || path.ends_with(".glb") {
-                                    commands.spawn((
-                                        Transform::default(),
-                                        Visibility::default(),
-                                        GltfPrefab {
-                                            path,
-                                            scene: "Scene0".into(),
-                                        },
-                                        PrefabMarker,
-                                    ));
-                                } else {
-                                    error!("Unknown file type: {}", path);
-                                }
-                            }
-                        }
-                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let width = ui.available_width();
-                    //let distance = width / 2. - 40.;
                     ui.add_space(15.0);
 
-                    // First, draw the window for toasts
-                    if toasts.has_toasts() {
-                        egui::Window::new("Errors")
-                            .default_size(egui::Vec2::new(80., 32.))
-                            .default_pos(egui::pos2(width, 32.))
-                            .movable(true)
-                            .resizable(true)
-                            .open(&mut menu_state.show_toasts)
-                            .show(ctx, |ui| {
-                                ui.vertical_centered_justified(|ui| {
-                                    if ui.add(egui::Button::new("Clear all 🗑")).clicked() {
-                                        clear_toast.write(ClearToastMessage::all());
-                                    };
-                                });
-                                egui::Grid::new("error_console_log").show(ui, |ui| {
-                                    for (index, error) in
-                                        toasts.toasts_per_kind.error.iter().enumerate()
-                                    {
-                                        ui.label(RichText::new("ERROR").color(ERROR_COLOR));
-                                        ui.label(error);
-                                        if ui.button("🗙").clicked() {
-                                            clear_toast.write(ClearToastMessage::error(index));
-                                        }
-                                        ui.end_row();
-                                    }
-                                    for (index, warning) in
-                                        toasts.toasts_per_kind.warning.iter().enumerate()
-                                    {
-                                        ui.label(RichText::new("WARN ").color(WARN_COLOR));
-                                        ui.label(warning);
-                                        if ui.button("🗙").clicked() {
-                                            clear_toast.write(ClearToastMessage::warn(index));
-                                        }
-                                        ui.end_row();
-                                    }
-                                })
-                            });
-                    }
-
-                    // Then handle the in bar UI
-                    if ui
-                        .button(
-                            RichText::new(format!("⚠ {}", toasts.toasts_per_kind.warning.len()))
-                                .color(if toasts.has_toasts() {
-                                    WARN_COLOR
-                                } else {
-                                    STROKE_COLOR
-                                }),
-                        )
-                        .clicked()
-                    {
-                        menu_state.show_toasts = !menu_state.show_toasts;
-                    }
-                    if ui
-                        .button(
-                            RichText::new(format!("🚫 {}", toasts.toasts_per_kind.error.len()))
-                                .color(if toasts.has_toasts() {
-                                    ERROR_COLOR
-                                } else {
-                                    STROKE_COLOR
-                                }),
-                        )
-                        .clicked()
-                    {
-                        menu_state.show_toasts = !menu_state.show_toasts;
-                    }
+                    menu_state
+                        .toast_console
+                        .ui(ui, ctx_ref, &toasts, &mut clear_toast, width);
 
                     // Button to start the game
                     let play_button = play_icon(sizing.small_icon.to_size(), "Play");
@@ -672,7 +369,14 @@ pub fn top_menu(
         });
     });
 
-    migrate_window(ctx, &mut menu_state, &registry, &mut toast_writer);
+    match menu_state.migrate_window.ui(ctx) {
+        Some(MigrateWindowAction::Confirm) => {
+            run_migration(&registry, &mut toast_writer);
+            menu_state.migrate_window.close();
+        }
+        Some(MigrateWindowAction::Close) => menu_state.migrate_window.close(),
+        None => {}
+    }
 
     for event in events.read() {
         menu_state.path.clone_from(&event.path);
@@ -685,92 +389,54 @@ pub fn top_menu(
     Ok(())
 }
 
-/// Shows what a project migration would do and runs it once the user confirms.
-fn migrate_window(
-    ctx: &egui::Context,
+/// Carries out what the file menu reported.
+fn apply_file_action(
+    action: FileMenuAction,
     menu_state: &mut MenuToolbarState,
+    commands: &mut Commands,
+    editor_events: &mut MessageWriter<EditorEvent>,
     registry: &AppTypeRegistry,
-    toasts: &mut MessageWriter<space_shared::toast::ToastMessage>,
 ) {
-    use space_shared::toast::{ToastKind, ToastMessage};
+    match action {
+        FileMenuAction::LoadScene { name } => {
+            editor_events.write(EditorEvent::Load(EditorPrefabPath::File(format!(
+                "{name}.scn.ron"
+            ))));
+            menu_state.path = name;
+        }
+        FileMenuAction::SaveScene { path } => {
+            editor_events.write(EditorEvent::Save(EditorPrefabPath::File(path)));
+        }
+        FileMenuAction::LoadGltf { path } => {
+            editor_events.write(EditorEvent::LoadGltfAsPrefab(path));
+        }
+        FileMenuAction::OpenSubscene { path } => spawn_subscene(commands, path),
+        FileMenuAction::PreviewMigration => {
+            // Dry run first, so nothing is written until the user confirms
+            menu_state
+                .migrate_window
+                .open(preview_migration(registry));
+        }
+    }
+}
 
-    let Some(outcomes) = &menu_state.migrate_preview else {
-        return;
-    };
-    let summary = ProjectSummary::from_outcomes(outcomes);
-    let mut confirm = false;
-    let mut cancel = false;
-
-    egui::Window::new("Migrate Scenes")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
-            ui.label(summary.headline(false));
-            ui.add_space(4.0);
-
-            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for (path, changes) in &summary.migrated {
-                    ui.label(format!("{}  ({changes} changes)", path.display()));
-                }
-                for (path, reason) in summary.skipped.iter().chain(&summary.failed) {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        format!("{}: {reason}", path.display()),
-                    );
-                }
-                if !summary.unresolved.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label("Unknown types, left exactly as they are in the files:");
-                    for path in &summary.unresolved {
-                        ui.monospace(path);
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if !summary.is_up_to_date()
-                    && ui
-                        .button(format!("Migrate {} scenes", summary.migrated.len()))
-                        .on_hover_text("Each original is saved next to it as .bak first")
-                        .clicked()
-                {
-                    confirm = true;
-                }
-                if ui
-                    .button(if summary.is_up_to_date() { "Close" } else { "Cancel" })
-                    .clicked()
-                {
-                    cancel = true;
-                }
-            });
-        });
-
-    if cancel {
-        menu_state.migrate_preview = None;
+/// Spawns a scene or glTF picked in the subscene dialog as a prefab entity.
+fn spawn_subscene(commands: &mut Commands, path: String) {
+    if path.ends_with(".scn.ron") {
+        commands.spawn((PrefabBundle::new(&path), PrefabMarker));
         return;
     }
-    if !confirm {
+    if path.ends_with(".gltf") || path.ends_with(".glb") {
+        commands.spawn((
+            Transform::default(),
+            Visibility::default(),
+            GltfPrefab {
+                path,
+                scene: "Scene0".into(),
+            },
+            PrefabMarker,
+        ));
         return;
     }
-
-    let done = migrate_project(
-        std::path::Path::new("assets"),
-        &registry.read(),
-        &MigrateOptions::default(),
-        false,
-    );
-    let result = ProjectSummary::from_outcomes(&done);
-    let kind = if result.failed.is_empty() {
-        ToastKind::Success
-    } else {
-        ToastKind::Error
-    };
-    info!("{}", result.headline(true));
-    for (path, error) in &result.failed {
-        error!("Could not migrate {}: {error}", path.display());
-    }
-    toasts.write(ToastMessage::new(&result.headline(true), kind));
-    menu_state.migrate_preview = None;
+    error!("Unknown file type: {}", path);
 }
