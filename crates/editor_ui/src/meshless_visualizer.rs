@@ -1,17 +1,14 @@
 use anyhow::anyhow;
 use bevy::{
-    math::primitives as math_shapes, prelude::*, render::view::RenderLayers, utils::HashMap,
+    camera::visibility::RenderLayers,
+    platform::collections::HashMap,
+    prelude::*,
+    shape as math_shapes,
 };
 use bevy_asset_loader::{
     asset_collection::AssetCollection,
     dynamic_asset::{DynamicAsset, DynamicAssetCollection},
     prelude::DynamicAssetType,
-};
-use bevy_mod_billboard::{
-    prelude::BillboardPlugin, BillboardMeshHandle, BillboardTextureBundle, BillboardTextureHandle,
-};
-use bevy_mod_picking::backends::raycast::{
-    bevy_mod_raycast::prelude::RaycastVisibility, RaycastBackendSettings,
 };
 use space_prefab::editor_registry::EditorRegistryExt;
 use space_shared::*;
@@ -32,16 +29,52 @@ impl Plugin for MeshlessVisualizerPlugin {
                     next_editor_state.set(EditorState::Editor);
                 },
             )
-            .insert_resource(RaycastBackendSettings {
-                raycast_visibility: RaycastVisibility::Ignore,
-                ..Default::default()
-            })
-            .add_plugins(BillboardPlugin)
             .add_systems(
                 Update,
-                (visualize_meshless, visualize_custom_meshless).in_set(EditorSet::Editor),
+                (
+                    visualize_meshless,
+                    visualize_custom_meshless,
+                    face_editor_camera,
+                )
+                    .in_set(EditorSet::Editor),
             )
             .editor_registry::<CustomMeshless>();
+    }
+}
+
+/// Marks an entity that always turns to face the editor camera
+#[derive(Component, Clone, Copy, Default, Reflect)]
+#[reflect(Component, Default)]
+pub struct Billboard;
+
+/// Unlit, double sided material that shows an icon on a billboard quad
+fn billboard_material(image: Handle<Image>) -> StandardMaterial {
+    StandardMaterial {
+        base_color_texture: Some(image),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        cull_mode: None,
+        ..default()
+    }
+}
+
+/// Turns every billboard to face the editor camera, keeping the parent's rotation out of it
+fn face_editor_camera(
+    cameras: Query<&GlobalTransform, (With<EditorCameraMarker>, With<Camera>)>,
+    mut billboards: Query<(&mut Transform, &ChildOf), With<Billboard>>,
+    globals: Query<&GlobalTransform>,
+) {
+    let Some(camera) = cameras.iter().next() else {
+        return;
+    };
+    let camera_rotation = camera.compute_transform().rotation;
+
+    for (mut transform, child_of) in billboards.iter_mut() {
+        let parent_rotation = globals
+            .get(child_of.parent())
+            .map(|global| global.compute_transform().rotation)
+            .unwrap_or(Quat::IDENTITY);
+        transform.rotation = parent_rotation.inverse() * camera_rotation;
     }
 }
 
@@ -223,15 +256,16 @@ pub fn visualize_meshless(
             Without<EditorCameraMarker>,
         ),
     >,
-    visualized: Query<&BillboardMeshHandle>,
+    visualized: Query<&Billboard>,
     editor_icons: Res<EditorIconAssets>,
+    asset_server: Res<AssetServer>,
 ) {
     for (parent, children, light_type) in &lights {
         // change is none to doesn't contain
         // this then covers the case that lights could have children other than these
         if children.is_none()
             || children.is_some_and(|children| {
-                children.iter().all(|child| visualized.get(*child).is_err())
+                children.iter().all(|child| visualized.get(child).is_err())
             })
         {
             let image = match light_type {
@@ -243,21 +277,20 @@ pub fn visualize_meshless(
             // creates a mesh for the icon, as well as a clickable sphere that can be selected to interact with the grandparent, being the actual entity in question
             let child = commands
                 .spawn((
-                    BillboardTextureBundle {
-                        mesh: bevy_mod_billboard::BillboardMeshHandle(editor_icons.square.clone()),
-                        texture: BillboardTextureHandle(image.clone()),
-                        ..default()
-                    },
+                    Billboard,
+                    Mesh3d(editor_icons.square.clone()),
+                    MeshMaterial3d(asset_server.add(billboard_material(image.clone()))),
+                    Transform::default(),
                     RenderLayers::layer(LAST_RENDER_LAYER.into()),
                     Name::from("Billboard Texture"),
                 ))
                 .with_children(|adult| {
                     adult.spawn((
-                        MaterialMeshBundle::<StandardMaterial> {
-                            mesh: editor_icons.sphere.clone(),
-                            visibility: Visibility::Hidden,
-                            ..default()
-                        },
+                        Mesh3d(editor_icons.sphere.clone()),
+                        MeshMaterial3d::<StandardMaterial>(Handle::default()),
+                        Visibility::Hidden,
+                        Transform::default(),
+                        Pickable::default(),
                         SelectParent { parent },
                         Name::from("Billboard Mesh"),
                     ));
@@ -269,26 +302,25 @@ pub fn visualize_meshless(
     for (parent, children) in &cams {
         if children.is_none()
             || children.is_some_and(|children| {
-                children.iter().all(|child| visualized.get(*child).is_err())
+                children.iter().all(|child| visualized.get(child).is_err())
             })
         {
             let child = commands
                 .spawn((
-                    BillboardTextureBundle {
-                        mesh: bevy_mod_billboard::BillboardMeshHandle(editor_icons.square.clone()),
-                        texture: BillboardTextureHandle(editor_icons.camera.clone()),
-                        ..default()
-                    },
+                    Billboard,
+                    Mesh3d(editor_icons.square.clone()),
+                    MeshMaterial3d(asset_server.add(billboard_material(editor_icons.camera.clone()))),
+                    Transform::default(),
                     RenderLayers::layer(LAST_RENDER_LAYER.into()),
                     Name::from("Billboard Texture"),
                 ))
                 .with_children(|adult| {
                     adult.spawn((
-                        MaterialMeshBundle::<StandardMaterial> {
-                            mesh: editor_icons.sphere.clone(),
-                            visibility: Visibility::Hidden,
-                            ..default()
-                        },
+                        Mesh3d(editor_icons.sphere.clone()),
+                        MeshMaterial3d::<StandardMaterial>(Handle::default()),
+                        Visibility::Hidden,
+                        Transform::default(),
+                        Pickable::default(),
                         SelectParent { parent },
                         Name::from("Billboard Mesh"),
                     ));
@@ -306,12 +338,12 @@ pub fn visualize_custom_meshless(
     asset_server: Res<AssetServer>,
     objects: Query<(Entity, &CustomMeshless, Option<&Children>)>,
     editor_icons: Res<EditorIconAssets>,
-    visualized: Query<&BillboardMeshHandle>,
+    visualized: Query<&Billboard>,
 ) {
     for (entity, meshless, children) in objects.iter() {
         if children.is_none()
             || children.is_some_and(|children| {
-                children.iter().all(|child| visualized.get(*child).is_err())
+                children.iter().all(|child| visualized.get(child).is_err())
             })
         {
             let child = match &meshless.visual {
@@ -324,23 +356,22 @@ pub fn visualize_custom_meshless(
                     };
                     commands
                         .spawn((
-                            BillboardTextureBundle {
-                                mesh: BillboardMeshHandle(mesh.clone().unwrap_or_else(|| {
-                                    asset_server.add(math_shapes::Rectangle::new(2., 2.).into())
-                                })),
-                                texture: BillboardTextureHandle(texture),
-                                ..default()
-                            },
+                            Billboard,
+                            Mesh3d(mesh.clone().unwrap_or_else(|| {
+                                asset_server.add(math_shapes::Rectangle::new(2., 2.).into())
+                            })),
+                            MeshMaterial3d(asset_server.add(billboard_material(texture))),
+                            Transform::default(),
                             Name::from("Billboard Texture"),
                             RenderLayers::layer(LAST_RENDER_LAYER.into()),
                         ))
                         .with_children(|adult| {
                             adult.spawn((
-                                MaterialMeshBundle::<StandardMaterial> {
-                                    mesh: editor_icons.sphere.clone(),
-                                    visibility: Visibility::Hidden,
-                                    ..default()
-                                },
+                                Mesh3d(editor_icons.sphere.clone()),
+                                MeshMaterial3d::<StandardMaterial>(Handle::default()),
+                                Visibility::Hidden,
+                                Transform::default(),
+                                Pickable::default(),
                                 SelectParent { parent: entity },
                                 Name::from("Billboard Mesh"),
                             ));
@@ -349,16 +380,15 @@ pub fn visualize_custom_meshless(
                 }
                 MeshlessModel::Object { mesh, material } => commands
                     .spawn((
-                        MaterialMeshBundle {
-                            mesh: mesh.clone().unwrap_or_else(|| editor_icons.sphere.clone()),
-                            material: material.clone().unwrap_or_else(|| {
-                                asset_server.add(StandardMaterial {
-                                    unlit: true,
-                                    ..default()
-                                })
-                            }),
-                            ..default()
-                        },
+                        Mesh3d(mesh.clone().unwrap_or_else(|| editor_icons.sphere.clone())),
+                        MeshMaterial3d(material.clone().unwrap_or_else(|| {
+                            asset_server.add(StandardMaterial {
+                                unlit: true,
+                                ..default()
+                            })
+                        })),
+                        Transform::default(),
+                        Pickable::default(),
                         SelectParent { parent: entity },
                         RenderLayers::layer(LAST_RENDER_LAYER.into()),
                         Name::from("Meshless Object"),
@@ -377,13 +407,13 @@ pub fn clean_meshless(
     objects: Query<
         Entity,
         (
-            Or<(With<BillboardTextureHandle>, With<BillboardMeshHandle>)>,
-            With<Parent>,
+            With<Billboard>,
+            With<ChildOf>,
         ),
     >,
 ) {
     for entity in objects.iter() {
-        commands.entity(entity).despawn_recursive();
+        commands.entity(entity).despawn();
     }
 }
 
@@ -445,18 +475,10 @@ pub fn draw_light_gizmo(
                     let inner_rad = range.length() * spot.inner_angle.tan();
 
                     // circle at the end of the light range at both angles
-                    gizmos.circle(
-                        transform.translation + range,
-                        Dir3::new_unchecked(transform.back().normalize()),
-                        outer_rad,
-                        spot.color.with_alpha(1.0),
-                    );
-                    gizmos.circle(
-                        transform.translation + range,
-                        Dir3::new_unchecked(transform.back().normalize()),
-                        inner_rad,
-                        spot.color.with_alpha(1.0),
-                    );
+                    // Circles face local +Z, which is the light's back direction
+                    let end_cap = Isometry3d::new(transform.translation + range, transform.rotation);
+                    gizmos.circle(end_cap, outer_rad, spot.color.with_alpha(1.0));
+                    gizmos.circle(end_cap, inner_rad, spot.color.with_alpha(1.0));
 
                     // amount of lines to draw around the "cone" that the light creates
                     let num_segments = 8;
@@ -491,8 +513,7 @@ pub fn draw_light_gizmo(
                 }
                 (_, _, Some(point)) => {
                     gizmos.sphere(
-                        transform.translation,
-                        Quat::IDENTITY,
+                        Isometry3d::from_translation(transform.translation),
                         point.range,
                         point.color.with_alpha(1.0),
                     );
@@ -516,7 +537,7 @@ mod tests {
             AssetPlugin::default(),
             ImagePlugin::default(),
         ));
-        app.init_asset::<bevy::render::mesh::Mesh>();
+        app.init_asset::<bevy::mesh::Mesh>();
         app.add_systems(PreUpdate, register_assets);
         app.update();
 
@@ -531,14 +552,15 @@ mod tests {
         app.add_systems(Startup, |mut commands: Commands| {
             commands.spawn_empty();
             commands.spawn_empty().with_children(|cb| {
-                cb.spawn(BillboardTextureBundle::default());
+                cb.spawn(Billboard);
             });
         });
         app.add_systems(Update, clean_meshless);
         app.update();
 
-        let mut query = app.world_mut().query::<Entity>();
+        // Resources are entities now, so only check that no billboards are left
+        let mut query = app.world_mut().query::<&Billboard>();
 
-        assert_eq!(query.iter(&app.world()).count(), 2);
+        assert_eq!(query.iter(app.world()).count(), 0);
     }
 }

@@ -1,7 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 use std::sync::Arc;
 
-use bevy::{ecs::query::QueryFilter, prelude::*, utils::HashMap};
+use bevy::{ecs::query::QueryFilter, platform::collections::HashMap, prelude::*};
 use bevy_egui::{
     egui::{collapsing_header::CollapsingState, Label, PointerButton, TextEdit},
     *,
@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// Event to clone entity with clone all registered components
-#[derive(Event)]
+#[derive(Message)]
 pub struct CloneEvent {
     pub id: Entity,
 }
@@ -82,7 +82,7 @@ impl Plugin for SpaceHierarchyPlugin {
                 .in_set(EditorSet::Editor)
                 .before(UndoSet::PerType),
         );
-        app.add_event::<CloneEvent>();
+        app.add_message::<CloneEvent>();
     }
 }
 
@@ -98,7 +98,7 @@ pub type HierarchyQueryIter<'a> = (
     Entity,
     Option<&'a Name>,
     Option<&'a Children>,
-    Option<&'a Parent>,
+    Option<&'a ChildOf>,
 );
 
 /// Rebuilt every frame while the hierarchy draws, so it matches the screen.
@@ -142,9 +142,9 @@ pub fn show_hierarchy(
     query: Query<HierarchyQueryIter, With<PrefabMarker>>,
     all_entities: Query<HierarchyQueryIter>,
     mut selected: Query<Entity, With<Selected>>,
-    mut clone_events: EventWriter<CloneEvent>,
+    mut clone_events: MessageWriter<CloneEvent>,
     mut ui: NonSendMut<EditorUiRef>,
-    mut changes: EventWriter<NewChange>,
+    mut changes: MessageWriter<NewChange>,
     mut state: ResMut<HierarchyTabState>,
     auto_children: Query<(), With<SceneAutoChild>>,
     bundles: Res<BundleReg>,
@@ -248,7 +248,7 @@ type DrawIter<'a> = (
     Entity,
     Option<&'a Name>,
     Option<&'a Children>,
-    Option<&'a Parent>,
+    Option<&'a ChildOf>,
 );
 
 // Draws Scene Entities with context to the UI
@@ -258,8 +258,8 @@ fn draw_entity<F: QueryFilter>(
     query: &Query<DrawIter, F>,
     entity: Entity,
     selected: &mut Query<Entity, With<Selected>>,
-    clone_events: &mut EventWriter<CloneEvent>,
-    changes: &mut EventWriter<NewChange>,
+    clone_events: &mut MessageWriter<CloneEvent>,
+    changes: &mut MessageWriter<NewChange>,
     auto_children: &Query<(), With<SceneAutoChild>>,
     bundles: &BundleReg,
     rows: &mut VisibleRows,
@@ -276,7 +276,7 @@ fn draw_entity<F: QueryFilter>(
 
     let is_selected = selected.contains(entity);
 
-    if children.is_some_and(|children| children.iter().any(|child| query.get(*child).is_ok())) {
+    if children.is_some_and(|children| children.iter().any(|child| query.get(child).is_ok())) {
         CollapsingState::load_with_default_open(
             ui.ctx(),
             ui.make_persistent_id(entity_name.clone()),
@@ -296,7 +296,7 @@ fn draw_entity<F: QueryFilter>(
             if is_auto_child {
                 response.context_menu(|ui| {
                     if ui.button("Delete").clicked() {
-                        commands.entity(entity).despawn_recursive();
+                        commands.entity(entity).despawn();
                     }
                     ui.label(crate::egui::RichText::new("⚠ Concrete Bevy entity cannot be reparented or cloned.\nTry \"Unpack gltf as prefab\" for that.").color(WARN_COLOR));
                 });
@@ -326,7 +326,7 @@ fn draw_entity<F: QueryFilter>(
                     commands,
                     ui,
                     query,
-                    *child,
+                    child,
                     selected,
                     clone_events,
                     changes,
@@ -350,7 +350,7 @@ fn draw_entity<F: QueryFilter>(
         if is_auto_child {
             selectable.context_menu(|ui| {
                 if ui.button("Delete").clicked() {
-                    commands.entity(entity).despawn_recursive();
+                    commands.entity(entity).despawn();
                 }
                 ui.label(crate::egui::RichText::new("⚠ Concrete Bevy entity cannot be reparented or cloned.\nTry \"Unpack gltf as prefab\" for that.").color(WARN_COLOR));
             });
@@ -434,7 +434,7 @@ fn hierarchy_empty_context(
     query: &Query<HierarchyQueryIter, With<PrefabMarker>>,
     selected: &mut Query<Entity, With<Selected>>,
     commands: &mut Commands<'_, '_>,
-    changes: &mut EventWriter<'_, NewChange>,
+    changes: &mut MessageWriter<'_, NewChange>,
     bundles: &BundleReg,
 ) {
     if ui.button("New Entity").clicked() {
@@ -442,17 +442,17 @@ fn hierarchy_empty_context(
             .spawn_empty()
             .insert((PrefabMarker, Transform::default()))
             .id();
-        changes.send(NewChange {
+        changes.write(NewChange {
             change: Arc::new(AddedEntity { entity: id }),
         });
-        ui.close_menu();
+        ui.close();
     }
 
     if ui.button("Select All").clicked() {
         for (entity, ..) in query.iter() {
             commands.entity(entity).insert(Selected);
         }
-        ui.close_menu();
+        ui.close();
     }
 
     // Create a deselect all button if there is more than one entity selected
@@ -476,7 +476,7 @@ fn hierarchy_empty_context(
 
     if let Some(bundle) = picked {
         let entity = bundle.spawn(commands);
-        changes.send(NewChange {
+        changes.write(NewChange {
             change: Arc::new(AddedEntity { entity }),
         });
     }
@@ -486,10 +486,10 @@ fn hierarchy_entity_context(
     ui: &mut egui::Ui,
     commands: &mut Commands<'_, '_>,
     entity: Entity,
-    changes: &mut EventWriter<'_, NewChange>,
-    clone_events: &mut EventWriter<'_, CloneEvent>,
+    changes: &mut MessageWriter<'_, NewChange>,
+    clone_events: &mut MessageWriter<'_, CloneEvent>,
     selected: &mut Query<'_, '_, Entity, With<Selected>>,
-    parent: Option<&Parent>,
+    parent: Option<&ChildOf>,
     bundles: &BundleReg,
 ) {
     // Spawn and select new entity
@@ -502,7 +502,7 @@ fn hierarchy_entity_context(
                 .id();
             commands.entity(target).add_child(new_id);
 
-            changes.send(NewChange {
+            changes.write(NewChange {
                 change: Arc::new(AddedEntity { entity: new_id }),
             });
 
@@ -510,24 +510,24 @@ fn hierarchy_entity_context(
             commands.entity(target).remove::<Selected>();
             commands.entity(new_id).insert(Selected);
         }
-        ui.close_menu();
+        ui.close();
     }
 
     if ui.button("Delete").clicked() {
         for target in selected.iter() {
-            commands.entity(target).despawn_recursive();
-            changes.send(NewChange {
+            commands.entity(target).despawn();
+            changes.write(NewChange {
                 change: Arc::new(RemovedEntity { entity: target }),
             });
         }
-        ui.close_menu();
+        ui.close();
     }
 
     if ui.button("Clone").clicked() {
         for target in selected.iter() {
-            clone_events.send(CloneEvent { id: target });
+            clone_events.write(CloneEvent { id: target });
         }
-        ui.close_menu();
+        ui.close();
     }
 
     if !selected.is_empty() && !selected.contains(entity) && ui.button("Attach to").clicked() {
@@ -538,7 +538,7 @@ fn hierarchy_entity_context(
 
     if parent.is_some() && ui.button("Detach").clicked() {
         for target in selected.iter() {
-            commands.entity(target).remove_parent();
+            commands.entity(target).remove::<ChildOf>();
         }
     }
 
@@ -555,14 +555,14 @@ fn hierarchy_entity_context(
             let bundle = bundle.spawn(commands);
             commands.entity(target).add_child(bundle);
 
-            changes.send(NewChange {
+            changes.write(NewChange {
                 change: Arc::new(AddedEntity { entity: bundle }),
             });
 
             commands.entity(target).remove::<Selected>();
             commands.entity(bundle).insert(Selected);
         }
-        ui.close_menu();
+        ui.close();
     }
 }
 
@@ -572,7 +572,7 @@ pub struct ClonedEntity;
 fn clone_enitites(
     mut commands: Commands,
     query: Query<EntityRef>,
-    mut events: EventReader<CloneEvent>,
+    mut events: MessageReader<CloneEvent>,
     editor_registry: Res<EditorRegistry>,
 ) {
     for event in events.read() {
@@ -588,11 +588,11 @@ fn clone_enitites(
 
                     editor_registry.clone_entity_flat(&mut cmds, &entity);
 
-                    if let Some(parent) = entity.get::<Parent>() {
-                        if let Some(new_parent) = map.get(&parent.get()) {
+                    if let Some(parent) = entity.get::<ChildOf>() {
+                        if let Some(new_parent) = map.get(&parent.parent()) {
                             commands.entity(*new_parent).add_child(dst_id);
                         } else {
-                            commands.entity(parent.get()).add_child(dst_id);
+                            commands.entity(parent.parent()).add_child(dst_id);
                         }
                     }
 
@@ -611,11 +611,11 @@ fn clone_enitites(
 fn detect_cloned_entities(
     mut commands: Commands,
     query: Query<Entity, Added<ClonedEntity>>,
-    mut changes: EventWriter<NewChange>,
+    mut changes: MessageWriter<NewChange>,
 ) {
     for entity in query.iter() {
         commands.entity(entity).remove::<ClonedEntity>();
-        changes.send(NewChange {
+        changes.write(NewChange {
             change: Arc::new(AddedEntity { entity }),
         });
     }
@@ -625,13 +625,13 @@ fn hierarchy_hotkeys(
     hotkeys: Res<ButtonInput<SpaceHierarchyHotkey>>,
     selected: Query<Entity, With<Selected>>,
     mut commands: Commands,
-    mut changes: EventWriter<NewChange>,
-    mut clone_events: EventWriter<CloneEvent>,
+    mut changes: MessageWriter<NewChange>,
+    mut clone_events: MessageWriter<CloneEvent>,
 ) {
     if hotkeys.just_pressed(SpaceHierarchyHotkey::Delete) {
         for target in selected.iter() {
-            commands.entity(target).despawn_recursive();
-            changes.send(NewChange {
+            commands.entity(target).despawn();
+            changes.write(NewChange {
                 change: Arc::new(RemovedEntity { entity: target }),
             });
         }
@@ -639,7 +639,7 @@ fn hierarchy_hotkeys(
 
     if hotkeys.just_pressed(SpaceHierarchyHotkey::Duplicate) {
         for target in selected.iter() {
-            clone_events.send(CloneEvent { id: target });
+            clone_events.write(CloneEvent { id: target });
         }
     }
 }

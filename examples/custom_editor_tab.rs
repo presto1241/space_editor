@@ -78,10 +78,11 @@ fn system_tab(mut commands: Commands, mut ui: NonSendMut<EditorUiRef>) {
     ui.label("System Based");
 
     // If button is clicked spawn a new entity with
-    // SpatialBundle and Name components
+    // Transform, Visibility and Name components
     if ui.button("Add").clicked() {
         commands.spawn((
-            SpatialBundle::default(),
+            Transform::default(),
+            Visibility::default(),
             PrefabMarker,
             Name::new("New Entity".to_string()),
         ));

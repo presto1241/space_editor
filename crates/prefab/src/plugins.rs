@@ -1,19 +1,18 @@
 use bevy::{
-    core_pipeline::{
-        core_3d::{Camera3dDepthTextureUsage, ScreenSpaceTransmissionQuality},
-        tonemapping::{DebandDither, Tonemapping},
-    },
-    pbr::{CascadeShadowConfig, Cascades, CascadesVisibleEntities, CubemapVisibleEntities},
-    prelude::*,
-    render::{
-        camera::{CameraMainTextureUsages, CameraRenderGraph, Exposure},
+    camera::{
         primitives::{CascadesFrusta, CubemapFrusta, Frustum},
-        view::{ColorGrading, VisibleEntities},
+        visibility::{CascadesVisibleEntities, CubemapVisibleEntities, VisibleEntities},
+        Camera3dDepthTextureUsage, CameraMainTextureUsages, Exposure,
     },
+    light::{CascadeShadowConfig, Cascades},
+    pbr::ScreenSpaceTransmissionQuality,
+    prelude::*,
+    render::view::{ColorGrading, DebandDither, Tonemapping},
 };
-use bevy_scene_hook::HookPlugin;
+use crate::scene_hook::HookPlugin;
+use crate::scene_migrate::loader::SceneMigrationPlugin;
 use space_shared::toast::ToastMessage;
-use space_shared::{LightAreaToggle, PrefabMarker};
+use space_shared::LightAreaToggle;
 
 use crate::{
     component, editor_registry::EditorRegistryExt, load, prelude::EditorRegistryPlugin, save,
@@ -46,6 +45,11 @@ impl Plugin for BasePrefabPlugin {
             app.add_plugins(HookPlugin);
         }
 
+        // Must come after Bevy's WorldSerializationPlugin so its loader takes over scene extensions
+        if !app.is_plugin_added::<SceneMigrationPlugin>() {
+            app.add_plugins(SceneMigrationPlugin);
+        }
+
         if !app.is_plugin_added::<EditorRegistryPlugin>() {
             app.add_plugins(EditorRegistryPlugin);
         }
@@ -62,8 +66,8 @@ impl Plugin for BasePrefabPlugin {
                 .chain(),
         );
 
-        app.add_systems(Update, apply_deferred.in_set(PrefabSet::RelationApply));
-        app.add_systems(Update, apply_deferred.in_set(PrefabSet::PrefabChangeApply));
+        app.add_systems(Update, ApplyDeferred.in_set(PrefabSet::RelationApply));
+        app.add_systems(Update, ApplyDeferred.in_set(PrefabSet::PrefabChangeApply));
 
         app.register_type::<EntityLink>();
 
@@ -142,14 +146,13 @@ impl Plugin for BasePrefabPlugin {
         app.editor_registry::<Camera3d>();
         app.editor_registry::<Camera2d>();
         app.editor_registry::<Projection>();
-        app.editor_registry::<OrthographicProjection>();
         app.editor_registry::<PlaymodeCamera>();
 
         app.register_type::<Camera3dDepthTextureUsage>();
         app.register_type::<ScreenSpaceTransmissionQuality>();
 
         app.editor_relation::<Camera2d, Camera>();
-        app.editor_relation::<Camera2d, OrthographicProjection>();
+        app.editor_relation::<Camera2d, Projection>();
         app.editor_relation::<Camera3d, Camera>();
         app.editor_relation::<Camera3d, Projection>();
         app.editor_relation::<Camera3d, ColorGrading>();
@@ -160,8 +163,6 @@ impl Plugin for BasePrefabPlugin {
         app.editor_relation::<Camera, Tonemapping>();
         app.editor_relation::<Camera, DebandDither>();
         app.editor_relation::<Camera, CameraMainTextureUsages>();
-
-        app.add_systems(Update, camera_render_graph_creation);
 
         app.editor_registry::<PlayerStart>();
         app.editor_relation::<PlayerStart, Transform>();
@@ -197,7 +198,7 @@ impl Plugin for BasePrefabPlugin {
 
         app.editor_registry::<PlaymodeLight>();
 
-        app.add_event::<ToastMessage>();
+        app.add_message::<ToastMessage>();
 
         app.add_systems(OnEnter(EditorState::Game), spawn_player_start);
 
@@ -242,37 +243,18 @@ impl Plugin for BasePrefabPlugin {
     }
 }
 
-fn camera_render_graph_creation(
-    mut commands: Commands,
-    query: Query<
-        Entity,
-        (
-            With<Camera>,
-            With<Camera3d>,
-            With<PrefabMarker>,
-            Without<CameraRenderGraph>,
-        ),
-    >,
-) {
-    for e in query.iter() {
-        commands.entity(e).insert(CameraRenderGraph::new(
-            bevy::core_pipeline::core_3d::graph::Core3d,
-        ));
-    }
-}
-
 /// This systems automatically adds the global transform to entities that don't have it
 pub fn add_global_transform(
     mut commands: Commands,
     mut query: Query<
-        (Entity, &mut Transform, Option<&Parent>),
+        (Entity, &mut Transform, Option<&ChildOf>),
         (With<Transform>, Without<GlobalTransform>),
     >,
     globals: Query<&GlobalTransform>,
 ) {
     for (e, mut tr, parent) in query.iter_mut() {
         if let Some(parent) = parent {
-            if let Ok(parent_global) = globals.get(parent.get()) {
+            if let Ok(parent_global) = globals.get(parent.parent()) {
                 commands.entity(e).insert(parent_global.mul_transform(*tr));
             } else {
                 commands.entity(e).insert(GlobalTransform::from(*tr));
@@ -326,12 +308,14 @@ fn sync_asset_mesh(
     assets: Res<AssetServer>,
 ) {
     for (e, mesh) in changed.iter() {
-        commands.entity(e).insert(assets.load::<Mesh>(&mesh.path));
+        commands
+            .entity(e)
+            .insert(Mesh3d(assets.load::<Mesh>(&mesh.path)));
     }
 
     for e in deleted.read() {
-        if let Some(mut cmd) = commands.get_entity(e) {
-            cmd.remove::<Handle<Mesh>>();
+        if let Ok(mut cmd) = commands.get_entity(e) {
+            cmd.remove::<Mesh3d>();
             info!("Removed mesh handle for {:?}", e);
         }
     }
@@ -346,12 +330,12 @@ fn sync_asset_material(
     for (e, material) in changed.iter() {
         commands
             .entity(e)
-            .insert(assets.load::<StandardMaterial>(&material.path));
+            .insert(MeshMaterial3d(assets.load::<StandardMaterial>(&material.path)));
     }
 
     for e in deleted.read() {
-        if let Some(mut cmd) = commands.get_entity(e) {
-            cmd.remove::<Handle<StandardMaterial>>();
+        if let Ok(mut cmd) = commands.get_entity(e) {
+            cmd.remove::<MeshMaterial3d<StandardMaterial>>();
         }
     }
 }
@@ -359,23 +343,6 @@ fn sync_asset_material(
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn adds_camera_render_graph_to_prefab_camera() {
-        let mut app = App::new();
-
-        app.add_systems(Startup, |mut commands: Commands| {
-            commands.spawn((Camera::default(), Camera3d::default(), PrefabMarker));
-        })
-        .add_systems(Update, camera_render_graph_creation);
-
-        app.update();
-
-        let mut query = app
-            .world_mut()
-            .query_filtered::<Entity, With<CameraRenderGraph>>();
-        assert_eq!(query.iter(&app.world_mut()).count(), 1);
-    }
 
     #[test]
     fn removes_global_transform_from_untransformed_entities() {
@@ -412,13 +379,15 @@ mod test {
             .query_filtered::<Entity, With<ViewVisibility>>();
         assert_eq!(query.iter(&app.world_mut()).count(), 3);
 
+        // Visibility requires the computed components now, so the system has nothing to add
+        // and only the explicitly visible entity reports VISIBLE
         let mut query = app.world_mut().query::<&InheritedVisibility>();
         assert_eq!(
             query
                 .iter(&app.world_mut())
                 .filter(|v| v == &&InheritedVisibility::VISIBLE)
                 .count(),
-            2
+            1
         );
     }
 
@@ -428,7 +397,7 @@ mod test {
 
         app.add_systems(Startup, |mut commands: Commands| {
             commands.spawn(ViewVisibility::default());
-            commands.spawn(VisibilityBundle::default());
+            commands.spawn(Visibility::default());
             commands.spawn((ViewVisibility::default(), InheritedVisibility::VISIBLE));
         })
         .add_systems(Update, remove_computed_visibility);
@@ -449,8 +418,8 @@ mod test {
             commands.spawn(GlobalTransform::default());
             commands.spawn(Transform::default());
             let child = commands.spawn(Transform::default()).id();
-            commands.spawn(TransformBundle::default()).add_child(child);
-            commands.spawn(TransformBundle::default());
+            commands.spawn(Transform::default()).add_child(child);
+            commands.spawn(Transform::default());
         })
         .add_systems(Update, (add_global_transform, remove_global_transform));
 

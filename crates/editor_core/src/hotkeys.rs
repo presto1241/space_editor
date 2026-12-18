@@ -2,8 +2,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use bevy::prelude::*;
-use bevy::reflect::GetTypeRegistration;
-use bevy::utils::HashMap;
+use bevy::reflect::{GetTypeRegistration, Typed};
+use bevy::platform::collections::HashMap;
 
 use space_editor_tabs::EditorFocus;
 #[cfg(feature = "persistence_editor")]
@@ -33,6 +33,7 @@ pub trait Hotkey:
     + Reflect
     + FromReflect
     + GetTypeRegistration
+    + Typed
     + TypePath
     + PartialEq
     + Eq
@@ -257,13 +258,27 @@ fn hotkey_mapper<T>(
 {
     hotkeys.clear();
     for (key, binding) in bindings.bindings.iter() {
-        let active = !focus.typing && key.context().is_active(&focus);
+        let active = focus.accepts_hotkeys() && key.context().is_active(&focus);
         let pressed = active && chord_pressed(binding, &input);
         if pressed {
             hotkeys.press(*key);
         } else {
             hotkeys.release(*key);
         }
+    }
+}
+
+/// Run condition that flips on every press of the hotkey, like bevy's `input_toggle_active`.
+pub fn hotkey_toggle_active<T: Hotkey>(
+    default: bool,
+    key: T,
+) -> impl FnMut(Res<ButtonInput<T>>) -> bool + Clone {
+    let mut active = default;
+    move |input: Res<ButtonInput<T>>| {
+        if input.just_pressed(key) {
+            active = !active;
+        }
+        active
     }
 }
 
@@ -307,5 +322,84 @@ mod tests {
             let input = app.world().resource::<ButtonInput<TestKey>>();
             assert_eq!(input.pressed(TestKey::A), true);
         }
+    }
+
+    /// Presses A for one frame with the given focus and reports if the hotkey fired.
+    fn fires_with(focus: EditorFocus) -> bool {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(InputPlugin);
+        app.editor_hotkey(TestKey::A, vec![KeyCode::KeyA]);
+        app.insert_resource(focus);
+        app.update();
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+
+        app.world()
+            .resource::<ButtonInput<TestKey>>()
+            .pressed(TestKey::A)
+    }
+
+    #[test]
+    fn hotkeys_fire_when_nothing_else_has_focus() {
+        assert!(fires_with(EditorFocus::default()));
+    }
+
+    #[test]
+    fn typing_blocks_hotkeys() {
+        let mut focus = EditorFocus::default();
+        focus.typing = true;
+        assert!(!fires_with(focus));
+    }
+
+    #[test]
+    fn open_popup_blocks_hotkeys() {
+        let mut focus = EditorFocus::default();
+        focus.popup_open = true;
+        assert!(!fires_with(focus));
+    }
+
+    #[test]
+    fn focused_window_blocks_hotkeys() {
+        let mut focus = EditorFocus::default();
+        focus.keyboard_layer = Some(bevy_egui::egui::LayerId::new(
+            bevy_egui::egui::Order::Middle,
+            bevy_egui::egui::Id::new("window"),
+        ));
+        assert!(!fires_with(focus));
+    }
+
+    #[test]
+    fn toggle_flips_on_each_press() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(InputPlugin);
+        app.editor_hotkey(TestKey::A, vec![KeyCode::KeyA]);
+        let mut condition = IntoSystem::into_system(hotkey_toggle_active(false, TestKey::A));
+        condition.initialize(app.world_mut());
+
+        app.update();
+        assert!(!condition.run((), app.world_mut()).unwrap());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert!(condition.run((), app.world_mut()).unwrap());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyA);
+        app.update();
+        assert!(condition.run((), app.world_mut()).unwrap());
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyA);
+        app.update();
+        assert!(!condition.run((), app.world_mut()).unwrap());
     }
 }

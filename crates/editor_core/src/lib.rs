@@ -37,21 +37,22 @@ impl Plugin for EditorCore {
 
         app.configure_sets(Update, EditorLoadSet.in_set(EditorSet::Editor));
 
-        app.add_event::<EditorEvent>();
+        app.add_message::<EditorEvent>();
 
         app.init_resource::<PrefabMemoryCache>();
         app.init_resource::<EditorLoader>();
 
         app.add_systems(
             Update,
-            (apply_deferred, load_listener)
+            (ApplyDeferred, load_listener)
                 .chain()
                 .in_set(EditorLoadSet),
         );
         app.add_systems(Update, editor_event_listener);
 
-        app.auto_reflected_undo::<Parent>();
-        app.auto_reflected_undo::<Children>();
+        // Only ChildOf is tracked. Children is a relationship target that Bevy rebuilds from
+        // ChildOf through hooks, so restoring it by hand would fight the hooks.
+        app.auto_reflected_undo::<ChildOf>();
         app.auto_undo::<PrefabMarker>();
     }
 }
@@ -61,18 +62,18 @@ pub struct EditorLoadSet;
 
 #[derive(Resource, Default, Clone)]
 pub struct EditorLoader {
-    pub scene: Option<Handle<DynamicScene>>,
+    pub scene: Option<Handle<DynamicWorld>>,
 }
 
 fn editor_event_listener(
-    mut events: EventReader<EditorEvent>,
+    mut events: MessageReader<EditorEvent>,
     mut load_server: ResMut<EditorLoader>,
     assets: Res<AssetServer>,
     mut save_state: ResMut<NextState<SaveState>>,
     mut save_config: ResMut<SaveConfig>,
     mut start_game_state: ResMut<NextState<EditorState>>,
     cache: ResMut<PrefabMemoryCache>,
-    mut gltf_events: EventWriter<gltf_unpack::EditorUnpackGltf>,
+    mut gltf_events: MessageWriter<gltf_unpack::EditorUnpackGltf>,
     mut background_tasks: ResMut<BackgroundTaskStorage>,
 ) {
     for event in events.read() {
@@ -101,7 +102,7 @@ fn editor_event_listener(
                 start_game_state.set(EditorState::GamePrepare);
             }
             EditorEvent::LoadGltfAsPrefab(path) => {
-                gltf_events.send(gltf_unpack::EditorUnpackGltf { path: path.clone() });
+                gltf_events.write(gltf_unpack::EditorUnpackGltf { path: path.clone() });
             }
         }
     }

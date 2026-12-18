@@ -12,14 +12,15 @@ pub fn load_listener(world: &mut World) {
     };
     let mut prefab;
     {
-        let assets = world.resource::<Assets<DynamicScene>>();
+        let assets = world.resource::<Assets<DynamicWorld>>();
         if let Some(scene) = &load_server.scene {
             if let Some(scene) = assets.get(scene) {
-                let Ok(mut scene) = Scene::from_dynamic_scene(scene, &app_registry) else {
+                let type_registry = app_registry.read();
+                let Ok(scene) = WorldAsset::from_dynamic_world(scene, &type_registry) else {
                     return;
                 };
-                scene.world.insert_resource(app_registry);
-                prefab = DynamicScene::from_scene(&scene); //kill me, is it clone() analog for DynamicScene
+                // Round trip through a world is how we get an owned copy of the dynamic world
+                prefab = DynamicWorld::from_world_asset(&scene, &type_registry);
             } else {
                 return;
             }
@@ -28,7 +29,7 @@ pub fn load_listener(world: &mut World) {
         }
     }
     let Some(mut editor_loader) = world.get_resource_mut::<EditorLoader>() else {
-        world.send_event(ToastMessage::new(
+        world.write_message(ToastMessage::new(
             "Failed to get prefab loader",
             egui_toast::ToastKind::Error,
         ));
@@ -43,13 +44,13 @@ pub fn load_listener(world: &mut World) {
         .collect();
     for (entity, name) in mark_to_delete {
         let mut despawned = false;
-        if let Some(e) = world.get_entity_mut(entity) {
-            e.despawn_recursive();
+        if let Ok(e) = world.get_entity_mut(entity) {
+            e.despawn();
             despawned = true;
         }
 
         if despawned {
-            world.send_event(ToastMessage::new(
+            world.write_message(ToastMessage::new(
                 &if name.is_some() {
                     format!(
                         "Despawning {}: {:?}",
@@ -72,13 +73,13 @@ pub fn load_listener(world: &mut World) {
     let res = prefab.write_to_world(world, &mut map);
     match res {
         Ok(_) => {
-            world.send_event(ToastMessage::new(
+            world.write_message(ToastMessage::new(
                 "Prefab loaded successfully",
                 egui_toast::ToastKind::Success,
             ));
         }
         Err(err) => {
-            world.send_event(ToastMessage::new(
+            world.write_message(ToastMessage::new(
                 &format!("Failed to create scene:\n{err}"),
                 egui_toast::ToastKind::Error,
             ));

@@ -1,23 +1,39 @@
+use crate::global_hotkeys::EditorGlobalHotkey;
 use crate::*;
-use bevy::prelude::*;
+use bevy::{
+    picking::{
+        events::PointerPress,
+        mesh_picking::{ray_cast::RayCastVisibility, MeshPickingPlugin, MeshPickingSettings},
+        pointer::PointerButton,
+    },
+    prelude::*,
+};
 
 pub struct EditorPickingPlugin;
 
 impl Plugin for EditorPickingPlugin {
     #[cfg(not(tarpaulin_include))]
     fn build(&self, app: &mut App) {
-        app.add_plugins(bevy_mod_picking::DefaultPickingPlugins);
-
-        if let Some(mut raycast_backend) =
-            app.world_mut()
-                .get_resource_mut::<bevy_mod_picking::backends::raycast::RaycastBackendSettings>()
-        {
-            raycast_backend.require_markers = true;
+        if !app.is_plugin_added::<MeshPickingPlugin>() {
+            app.add_plugins(MeshPickingPlugin);
         }
+
+        // Only marked cameras and Pickable entities take part. Hidden selection
+        // helpers (icon spheres) must still be hit, so visibility is ignored
+        app.insert_resource(MeshPickingSettings {
+            require_markers: true,
+            ray_cast_visibility: RayCastVisibility::Any,
+        });
 
         app.add_systems(
             PostUpdate,
-            (auto_add_picking, select_listener.after(UiSystemSet))
+            (
+                auto_add_picking,
+                // The gizmo claims the pointer inside the egui pass, so selection has to wait for it
+                select_listener
+                    .after(UiSystemSet)
+                    .after(bevy_egui::EguiPostUpdateSet::EndPass),
+            )
                 .run_if(in_state(EditorState::Editor)),
         );
         app.add_systems(PostUpdate, auto_add_picking_dummy);
@@ -29,27 +45,21 @@ pub fn auto_add_picking(
     query: Query<Entity, (With<PrefabMarker>, Without<Pickable>)>,
 ) {
     for e in query.iter() {
-        commands.entity(e).insert((
-            PickableBundle::default(),
-            On::<Pointer<Down>>::send_event::<SelectEvent>(),
-            RaycastPickable,
-        ));
+        commands.entity(e).insert(Pickable::default());
     }
 }
 
 //Auto add picking for each child to propagate picking event up to prefab entity
 pub fn auto_add_picking_dummy(
     mut commands: Commands,
-    query: Query<(Entity, &Handle<Mesh>), AutoAddQueryFilter>,
+    query: Query<(Entity, &Mesh3d), AutoAddQueryFilter>,
     meshs: Res<Assets<Mesh>>,
 ) {
     for (e, mesh) in query.iter() {
         //Only meshed entity need to be pickable
-        if let Some(mesh) = meshs.get(mesh) {
+        if let Some(mesh) = meshs.get(&mesh.0) {
             if mesh.primitive_topology() == PrimitiveTopology::TriangleList {
-                commands
-                    .entity(e)
-                    .insert((PickableBundle::default(), RaycastPickable));
+                commands.entity(e).insert(Pickable::default());
             }
         }
     }
@@ -60,8 +70,8 @@ pub fn select_listener(
     query: Query<Entity, With<Selected>>,
     // may need to be optimized a bit so that there is less overlap
     prefabs: Query<Entity, With<PrefabMarker>>,
-    parents: Query<&Parent>,
-    mut events: EventReader<SelectEvent>,
+    parents: Query<&ChildOf>,
+    mut events: MessageReader<PointerPress>,
     pan_orbit_state: ResMut<EditorCameraEnabled>,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
@@ -70,13 +80,17 @@ pub fn select_listener(
         return;
     }
 
-    let mut stack = events.read().cloned().collect::<Vec<_>>();
+    // Walk up from the hit entity until we find the prefab that owns it
+    let mut stack = events
+        .read()
+        .map(|event| (event.entity, event.button))
+        .collect::<Vec<_>>();
 
-    while let Some(event) = stack.pop() {
-        info!("Select Event: {:?}", event.e);
+    while let Some((hit, button)) = stack.pop() {
+        info!("Select Event: {:?}", hit);
 
-        if let Ok(entity) = prefabs.get(event.e) {
-            match event.event.button {
+        if let Ok(entity) = prefabs.get(hit) {
+            match button {
                 PointerButton::Primary => {
                     commands.entity(entity).insert(Selected);
                     if !keyboard.pressed(KeyCode::ShiftLeft) {
@@ -88,11 +102,8 @@ pub fn select_listener(
                 PointerButton::Secondary => { /*Show context menu?*/ }
                 PointerButton::Middle => {}
             }
-        } else if let Ok(parent) = parents.get(event.e) {
-            stack.push(SelectEvent {
-                e: parent.get(),
-                event: event.event.clone(),
-            });
+        } else if let Ok(parent) = parents.get(hit) {
+            stack.push((parent.parent(), button));
         }
     }
 }
@@ -100,33 +111,16 @@ pub fn select_listener(
 pub fn delete_selected(
     mut commands: Commands,
     query: Query<Entity, With<Selected>>,
-    keyboard: Res<ButtonInput<KeyCode>>,
+    hotkeys: Res<ButtonInput<EditorGlobalHotkey>>,
 ) {
-    let shift = keyboard.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let ctrl = keyboard.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let delete = keyboard.any_just_pressed([KeyCode::Backspace, KeyCode::Delete]);
-
-    if ctrl && shift && delete {
-        for entity in query.iter() {
-            info!("Delete Entity: {entity:?}");
-            commands.entity(entity).despawn_recursive();
-        }
+    let delete = hotkeys.just_pressed(EditorGlobalHotkey::DeleteSelected)
+        || hotkeys.just_pressed(EditorGlobalHotkey::DeleteSelectedAlt);
+    if !delete {
+        return;
     }
-}
 
-impl From<ListenerInput<Pointer<Down>>> for SelectEvent {
-    fn from(value: ListenerInput<Pointer<Down>>) -> Self {
-        Self {
-            e: value.target(),
-            event: value,
-        }
+    for entity in query.iter() {
+        info!("Delete Entity: {entity:?}");
+        commands.entity(entity).despawn();
     }
-}
-
-/// This event used for selecting entities
-#[derive(Event, Clone, EntityEvent)]
-pub struct SelectEvent {
-    #[target]
-    e: Entity,
-    event: ListenerInput<Pointer<Down>>,
 }

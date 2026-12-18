@@ -5,7 +5,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use bevy::{prelude::*, utils::HashMap};
+use bevy::{platform::collections::HashMap, prelude::*};
 
 const MAX_REFLECT_RECURSION: i32 = 10;
 const AUTO_UNDO_LATENCY: i32 = 2;
@@ -23,8 +23,8 @@ impl Plugin for UndoPlugin {
         app.init_resource::<UndoIgnoreStorage>();
         app.init_resource::<ChangeChainSettings>();
 
-        app.add_event::<NewChange>();
-        app.add_event::<UndoRedo>();
+        app.add_message::<NewChange>();
+        app.add_message::<UndoRedo>();
 
         app.configure_sets(
             PostUpdate,
@@ -87,7 +87,7 @@ pub enum UndoSet {
     Global,
 }
 
-#[derive(Event)]
+#[derive(Message)]
 pub struct UndoRedoApplied<T> {
     pub entity: Entity,
     _phantom: std::marker::PhantomData<T>,
@@ -108,7 +108,7 @@ fn update_change_chain(
     mut buffer: Local<Vec<NewChange>>, //Buffer will use for chain reaction changes and collecting them together
     settings: Res<ChangeChainSettings>,
     mut change_chain: ResMut<ChangeChain>,
-    mut events: EventReader<NewChange>,
+    mut events: MessageReader<NewChange>,
 ) {
     //collect buffer
     let mut events_on_current_frame = 0;
@@ -166,10 +166,10 @@ fn clear_one_frame_ignore(
 }
 
 fn undo_redo_logic(world: &mut World) {
-    world.resource_scope::<Events<UndoRedo>, _>(|world, mut events| {
+    world.resource_scope::<Messages<UndoRedo>, _>(|world, mut events| {
         world.resource_scope::<ChangeChain, _>(|world, mut change_chain| {
             {
-                let mut reader = events.get_reader();
+                let mut reader = events.get_cursor();
                 for event in reader.read(&events) {
                     match event {
                         UndoRedo::Undo => {
@@ -243,13 +243,13 @@ pub enum ChangeResult {
     SuccessWithRemap(Vec<(Entity, Entity)>),
 }
 
-#[derive(Event)]
+#[derive(Message)]
 pub enum UndoRedo {
     Undo,
     Redo,
 }
 
-#[derive(Event, Clone)]
+#[derive(Message, Clone)]
 pub struct NewChange {
     pub change: Arc<dyn EditorChange + Send + Sync>,
 }
@@ -265,7 +265,7 @@ impl EditorChange for AddedEntity {
         entity_remap: &HashMap<Entity, Entity>,
     ) -> Result<ChangeResult, String> {
         let e = get_entity_with_remap(self.entity, entity_remap);
-        world.entity_mut(e).despawn_recursive();
+        world.entity_mut(e).despawn();
         world
             .resource_mut::<UndoIgnoreStorage>()
             .storage
@@ -296,7 +296,7 @@ impl EditorChange for RemovedEntity {
         remap: &HashMap<Entity, Entity>,
     ) -> Result<ChangeResult, String> {
         if let Some(e) = remap.get(&self.entity) {
-            if world.get_entity(*e).is_none() {
+            if world.get_entity(*e).is_err() {
                 let id = world
                     .spawn_empty()
                     .insert((UndoMarker, OneFrameUndoIgnore::default()))
@@ -381,7 +381,7 @@ impl<T: Component + Reflect + FromReflect> EditorChange for ReflectedComponentCh
                 .ok_or(format!("Failed to revert reflected entity `{:?}`", e))?,
             OneFrameUndoIgnore::default(),
         ));
-        world.send_event(UndoRedoApplied::<T> {
+        world.write_message(UndoRedoApplied::<T> {
             entity: e,
             _phantom: std::marker::PhantomData,
         });
@@ -423,7 +423,7 @@ impl<T: Component + Clone> EditorChange for AddedComponent<T> {
     ) -> Result<ChangeResult, String> {
         let e = get_entity_with_remap(self.entity, entity_remap);
         let mut add_to_ignore = false;
-        if let Some(mut e) = world.get_entity_mut(e) {
+        if let Ok(mut e) = world.get_entity_mut(e) {
             e.remove::<T>().insert(OneFrameUndoIgnore::default());
             add_to_ignore = true;
         }
@@ -465,14 +465,14 @@ impl<T: Component + Reflect + FromReflect> EditorChange for ReflectedAddedCompon
         let dst = entity_remap
             .get(&self.entity)
             .map_or(self.entity, |remapped| *remapped);
-        if let Some(mut e) = world.get_entity_mut(dst) {
+        if let Ok(mut e) = world.get_entity_mut(dst) {
             e.remove::<T>().insert(OneFrameUndoIgnore::default());
         }
         world
             .resource_mut::<UndoIgnoreStorage>()
             .storage
             .insert(dst, OneFrameUndoIgnore::default());
-        world.send_event(UndoRedoApplied::<T> {
+        world.write_message(UndoRedoApplied::<T> {
             entity: dst,
             _phantom: std::marker::PhantomData,
         });
@@ -511,7 +511,7 @@ impl<T: Component + Clone> EditorChange for RemovedComponent<T> {
         let mut remap = vec![];
         let dst = entity_remap.get(&self.entity).map_or_else(
             || {
-                if world.get_entity(self.entity).is_some() {
+                if world.get_entity(self.entity).is_ok() {
                     self.entity
                 } else {
                     let id = world.spawn_empty().id();
@@ -543,6 +543,61 @@ impl<T: Component + Clone> EditorChange for RemovedComponent<T> {
     }
 }
 
+/// True when `T` is a relationship such as `ChildOf`, whose hooks drop links to missing entities.
+fn is_relationship<T: Component>(world: &World) -> bool {
+    world
+        .component_id::<T>()
+        .and_then(|id| world.components().get_info(id))
+        .is_some_and(|info| info.relationship_accessor().is_some())
+}
+
+/// Points the entity references inside a restored relationship at entities that exist.
+///
+/// Relationship hooks remove a link whose target is gone, and undo restores newest changes
+/// first, so a child can be restored before its parent. Dead targets get a placeholder
+/// entity here which the later `RemovedEntity` revert adopts through the remap.
+fn resolve_relationship_targets<T: Reflect>(
+    world: &mut World,
+    value: &mut T,
+    entity_remap: &HashMap<Entity, Entity>,
+    new_remap: &mut Vec<(Entity, Entity)>,
+) {
+    // First pass only collects the references that point at dead, unmapped entities
+    let dead = std::cell::RefCell::new(Vec::new());
+    apply_for_every_typed_field::<Entity>(
+        value,
+        &|e| {
+            let unmapped = !entity_remap.contains_key(e);
+            if unmapped && world.get_entity(*e).is_err() {
+                dead.borrow_mut().push(*e);
+            }
+        },
+        MAX_REFLECT_RECURSION,
+    );
+
+    let mut combined = entity_remap.clone();
+    for old in dead.into_inner() {
+        if combined.contains_key(&old) {
+            continue;
+        }
+        let placeholder = world
+            .spawn((UndoMarker, OneFrameUndoIgnore::default()))
+            .id();
+        combined.insert(old, placeholder);
+        new_remap.push((old, placeholder));
+    }
+
+    apply_for_every_typed_field::<Entity>(
+        value,
+        &|e| {
+            if let Some(mapped) = combined.get(e) {
+                *e = *mapped;
+            }
+        },
+        MAX_REFLECT_RECURSION,
+    );
+}
+
 pub struct ReflectedRemovedComponent<T: Component + Reflect> {
     old_value: T,
     entity: Entity,
@@ -557,7 +612,7 @@ impl<T: Component + Reflect + FromReflect> EditorChange for ReflectedRemovedComp
         let mut remap = vec![];
         let dst = entity_remap.get(&self.entity).map_or_else(
             || {
-                if world.get_entity(self.entity).is_some() {
+                if world.get_entity(self.entity).is_ok() {
                     self.entity
                 } else {
                     let id = world.spawn_empty().id();
@@ -568,14 +623,18 @@ impl<T: Component + Reflect + FromReflect> EditorChange for ReflectedRemovedComp
             |remapped| *remapped,
         );
 
-        world.entity_mut(dst).insert((
-            <T as FromReflect>::from_reflect(&self.old_value).ok_or(format!(
-                "Failed to revert to destination entity `{:?}`",
-                dst
-            ))?,
-            OneFrameUndoIgnore::default(),
-        ));
-        world.send_event(UndoRedoApplied::<T> {
+        let mut value = <T as FromReflect>::from_reflect(&self.old_value).ok_or(format!(
+            "Failed to revert to destination entity `{:?}`",
+            dst
+        ))?;
+        if is_relationship::<T>(world) {
+            resolve_relationship_targets(world, &mut value, entity_remap, &mut remap);
+        }
+
+        world
+            .entity_mut(dst)
+            .insert((value, OneFrameUndoIgnore::default()));
+        world.write_message(UndoRedoApplied::<T> {
             entity: dst,
             _phantom: std::marker::PhantomData,
         });
@@ -692,7 +751,7 @@ impl AppAutoUndo for App {
 
         self.world_mut()
             .insert_resource(AutoUndoStorage::<T>::default());
-        self.add_event::<UndoRedoApplied<T>>();
+        self.add_message::<UndoRedoApplied<T>>();
 
         self.add_systems(
             PostUpdate,
@@ -700,7 +759,7 @@ impl AppAutoUndo for App {
                 auto_undo_update_cache::<T>,
                 auto_undo_add_init::<T>,
                 auto_undo_remove_detect::<T>,
-                apply_deferred,
+                ApplyDeferred,
                 auto_undo_system_changed::<T>,
                 auto_undo_system::<T>,
             )
@@ -718,7 +777,7 @@ impl AppAutoUndo for App {
 
         self.world_mut()
             .insert_resource(AutoUndoStorage::<T>::default());
-        self.add_event::<UndoRedoApplied<T>>();
+        self.add_message::<UndoRedoApplied<T>>();
 
         self.add_systems(
             PostUpdate,
@@ -726,7 +785,7 @@ impl AppAutoUndo for App {
                 auto_undo_reflected_update_cache::<T>,
                 auto_undo_reflected_add_init::<T>,
                 auto_undo_reflected_remove_detect::<T>,
-                apply_deferred,
+                ApplyDeferred,
                 auto_undo_system_changed::<T>,
                 auto_undo_reflected_system::<T>,
             )
@@ -744,7 +803,7 @@ impl AppAutoUndo for App {
 }
 
 fn apply_for_every_typed_field<D: Reflect>(
-    value: &mut dyn Reflect,
+    value: &mut dyn PartialReflect,
     applyer: &dyn Fn(&mut D),
     max_recursion: i32,
 ) {
@@ -752,7 +811,7 @@ fn apply_for_every_typed_field<D: Reflect>(
         return;
     }
     #[allow(clippy::option_if_let_else)]
-    if let Some(v) = value.as_any_mut().downcast_mut::<D>() {
+    if let Some(v) = value.try_downcast_mut::<D>() {
         applyer(v);
     } else {
         match value.reflect_mut() {
@@ -802,10 +861,10 @@ fn apply_for_every_typed_field<D: Reflect>(
                 }
             }
             bevy::reflect::ReflectMut::Map(s) => {
-                for field_idx in 0..s.len() {
-                    let (_key, value) = s.get_at_mut(field_idx).unwrap();
+                s.retain(&mut |_key, value| {
                     apply_for_every_typed_field(value, applyer, max_recursion - 1);
-                }
+                    true
+                });
             }
             bevy::reflect::ReflectMut::Enum(s) => {
                 for field_idx in 0..s.field_len() {
@@ -816,33 +875,50 @@ fn apply_for_every_typed_field<D: Reflect>(
                     );
                 }
             }
-            bevy::reflect::ReflectMut::Value(_v) => {
-                //do nothing. Value was checked before
+            bevy::reflect::ReflectMut::Set(_s) => {
+                //set elements are hashed so they can't be edited in place
+            }
+            bevy::reflect::ReflectMut::Opaque(_v) => {
+                //do nothing. Opaque value was checked before
             }
         }
     }
 }
 
-fn auto_remap_undo_redo<T: Component + Reflect>(
+/// Rewrites entity ids inside a restored component to the ids of the respawned entities.
+///
+/// Works on a reflected copy that is inserted back, so immutable components like `ChildOf`
+/// are supported and their relationship hooks keep `Children` in sync.
+fn auto_remap_undo_redo<T: Component + Reflect + FromReflect>(
+    mut commands: Commands,
     change_chain: Res<ChangeChain>,
-    mut query: Query<&mut T>,
-    mut undoredo_applied: EventReader<UndoRedoApplied<T>>,
+    query: Query<&T>,
+    mut undoredo_applied: MessageReader<UndoRedoApplied<T>>,
 ) {
     for event in undoredo_applied.read() {
         println!("remapping {:?}", event.entity);
-        if let Ok(mut data) = query.get_mut(event.entity) {
-            let reflect = data.as_reflect_mut();
+        let Ok(data) = query.get(event.entity) else {
+            continue;
+        };
+        let Some(mut remapped) = <T as FromReflect>::from_reflect(data) else {
+            continue;
+        };
 
-            apply_for_every_typed_field::<Entity>(
-                reflect,
-                &|v| {
-                    if let Some(e) = change_chain.entity_remap.get(v) {
-                        println!("remap {:?} to {:?}", v, e);
-                        *v = *e;
-                    }
-                },
-                MAX_REFLECT_RECURSION,
-            );
+        let changed = std::cell::Cell::new(false);
+        apply_for_every_typed_field::<Entity>(
+            &mut remapped,
+            &|v| {
+                if let Some(e) = change_chain.entity_remap.get(v) {
+                    println!("remap {:?} to {:?}", v, e);
+                    *v = *e;
+                    changed.set(true);
+                }
+            },
+            MAX_REFLECT_RECURSION,
+        );
+
+        if changed.get() {
+            commands.entity(event.entity).insert(remapped);
         }
     }
 }
@@ -872,12 +948,12 @@ fn auto_undo_add_init<T: Component + Clone>(
     mut storage: ResMut<AutoUndoStorage<T>>,
     query: Query<(Entity, &T), (With<UndoMarker>, Added<T>, Without<OneFrameUndoIgnore>)>,
     just_maker_added_query: Query<(Entity, &T), (Added<UndoMarker>, Without<OneFrameUndoIgnore>)>,
-    mut new_changes: EventWriter<NewChange>,
+    mut new_changes: MessageWriter<NewChange>,
 ) {
     for (e, data) in query.iter() {
         storage.storage.insert(e, data.clone());
         commands.entity(e).insert(OneFrameUndoIgnore::default());
-        new_changes.send(NewChange {
+        new_changes.write(NewChange {
             change: Arc::new(AddedComponent {
                 new_value: data.clone(),
                 entity: e,
@@ -895,14 +971,14 @@ fn auto_undo_reflected_add_init<T: Component + Reflect + FromReflect>(
     mut storage: ResMut<AutoUndoStorage<T>>,
     query: Query<(Entity, &T), (With<UndoMarker>, Added<T>, Without<OneFrameUndoIgnore>)>,
     just_maker_added_query: Query<(Entity, &T), (Added<UndoMarker>, Without<OneFrameUndoIgnore>)>,
-    mut new_changes: EventWriter<NewChange>,
+    mut new_changes: MessageWriter<NewChange>,
 ) {
     for (e, data) in query.iter() {
         storage
             .storage
             .insert(e, <T as FromReflect>::from_reflect(data).unwrap());
         commands.entity(e).insert(OneFrameUndoIgnore::default());
-        new_changes.send(NewChange {
+        new_changes.write(NewChange {
             change: Arc::new(ReflectedAddedComponent {
                 new_value: <T as FromReflect>::from_reflect(data).unwrap(),
                 entity: e,
@@ -928,13 +1004,13 @@ fn auto_undo_remove_detect<T: Component + Clone>(
     _commands: Commands,
     mut storage: ResMut<AutoUndoStorage<T>>,
     mut removed_query: RemovedComponents<T>,
-    mut new_changes: EventWriter<NewChange>,
+    mut new_changes: MessageWriter<NewChange>,
     ignore_storage: ResMut<UndoIgnoreStorage>,
 ) {
     for e in removed_query.read() {
         if !ignore_storage.storage.contains_key(&e) {
             if let Some(prev_value) = storage.storage.remove(&e) {
-                new_changes.send(NewChange {
+                new_changes.write(NewChange {
                     change: Arc::new(RemovedComponent {
                         old_value: prev_value,
                         entity: e,
@@ -949,13 +1025,13 @@ fn auto_undo_reflected_remove_detect<T: Component + Reflect + FromReflect>(
     _commands: Commands,
     mut storage: ResMut<AutoUndoStorage<T>>,
     mut removed_query: RemovedComponents<T>,
-    mut new_changes: EventWriter<NewChange>,
+    mut new_changes: MessageWriter<NewChange>,
     ignore_storage: ResMut<UndoIgnoreStorage>,
 ) {
     for e in removed_query.read() {
         if !ignore_storage.storage.contains_key(&e) {
             if let Some(prev_value) = storage.storage.remove(&e) {
-                new_changes.send(NewChange {
+                new_changes.write(NewChange {
                     change: Arc::new(ReflectedRemovedComponent {
                         old_value: prev_value,
                         entity: e,
@@ -980,25 +1056,25 @@ fn auto_undo_system_changed<T: Component>(
 fn auto_undo_system<T: Component + Clone>(
     mut commands: Commands,
     mut storage: ResMut<AutoUndoStorage<T>>,
-    mut query: Query<(Entity, &mut T), With<ChangedMarker<T>>>,
-    mut new_change: EventWriter<NewChange>,
+    query: Query<(Entity, Ref<T>), With<ChangedMarker<T>>>,
+    mut new_change: MessageWriter<NewChange>,
 ) {
-    for (e, data) in query.iter_mut() {
+    for (e, data) in query.iter() {
         if !data.is_changed() {
             commands.entity(e).remove::<ChangedMarker<T>>();
 
             if let Some(prev_value) = storage.storage.get(&e) {
-                new_change.send(NewChange {
+                new_change.write(NewChange {
                     change: Arc::new(ComponentChange {
                         old_value: prev_value.clone(),
-                        new_value: data.clone(),
+                        new_value: T::clone(&data),
                         entity: e,
                     }),
                 });
                 debug!("Auto undo change for entity {:?}", e);
             }
 
-            storage.storage.insert(e, data.clone());
+            storage.storage.insert(e, T::clone(&data));
         }
     }
 }
@@ -1006,8 +1082,8 @@ fn auto_undo_system<T: Component + Clone>(
 fn auto_undo_reflected_system<T: Component + Reflect + FromReflect>(
     mut commands: Commands,
     mut storage: ResMut<AutoUndoStorage<T>>,
-    mut query: Query<(Entity, &mut T, &mut ChangedMarker<T>)>,
-    mut new_change: EventWriter<NewChange>,
+    mut query: Query<(Entity, Ref<T>, &mut ChangedMarker<T>)>,
+    mut new_change: MessageWriter<NewChange>,
 ) {
     for (e, data, mut marker) in query.iter_mut() {
         if !data.is_changed() {
@@ -1019,10 +1095,10 @@ fn auto_undo_reflected_system<T: Component + Reflect + FromReflect>(
             commands.entity(e).remove::<ChangedMarker<T>>();
 
             if let Some(prev_value) = storage.storage.get(&e) {
-                new_change.send(NewChange {
+                new_change.write(NewChange {
                     change: Arc::new(ReflectedComponentChange {
                         old_value: <T as FromReflect>::from_reflect(prev_value).unwrap(),
-                        new_value: <T as FromReflect>::from_reflect(data.as_ref()).unwrap(),
+                        new_value: <T as FromReflect>::from_reflect(&*data).unwrap(),
                         entity: e,
                     }),
                 });
@@ -1031,7 +1107,7 @@ fn auto_undo_reflected_system<T: Component + Reflect + FromReflect>(
 
             storage
                 .storage
-                .insert(e, <T as FromReflect>::from_reflect(data.as_ref()).unwrap());
+                .insert(e, <T as FromReflect>::from_reflect(&*data).unwrap());
         } else {
             marker.latency = AUTO_UNDO_LATENCY;
         }

@@ -2,7 +2,7 @@ use crate::{
     schedule_editor_tab::ScheduleEditorTabStorage, tab_name::TabNameHolder, to_label,
     CollectedStyle, EditorTab, EditorUiReg,
 };
-use bevy::{prelude::*, utils::HashMap};
+use bevy::{platform::collections::HashMap, prelude::*};
 use bevy_egui::egui;
 use convert_case::{Case, Casing};
 
@@ -19,6 +19,8 @@ pub struct EditorTabViewer<'a, 'w, 's> {
     pub commands: &'a mut Commands<'w, 's>,
     pub registry: &'a mut HashMap<TabNameHolder, EditorUiReg>,
     pub visible: Vec<TabNameHolder>,
+    /// Layers the dock drew tabs into this pass (the background and any torn-off tab windows)
+    pub dock_layers: Vec<egui::LayerId>,
     pub tab_commands: Vec<EditorTabCommand>,
     pub style: CollectedStyle,
 }
@@ -26,7 +28,14 @@ pub struct EditorTabViewer<'a, 'w, 's> {
 impl<'a, 'w, 's> egui_dock::TabViewer for EditorTabViewer<'a, 'w, 's> {
     type Tab = TabNameHolder;
 
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::new(&*tab)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab_name: &mut Self::Tab) {
+        if !self.dock_layers.contains(&ui.layer_id()) {
+            self.dock_layers.push(ui.layer_id());
+        }
         if let Some(reg) = self.registry.get_mut(tab_name) {
             match reg {
                 EditorUiReg::ResourceBased {
@@ -81,12 +90,8 @@ impl<'a, 'w, 's> egui_dock::TabViewer for EditorTabViewer<'a, 'w, 's> {
         window.clear_background
     }
 
-    fn add_popup(
-        &mut self,
-        ui: &mut egui::Ui,
-        surface: egui_dock::SurfaceIndex,
-        node: egui_dock::NodeIndex,
-    ) {
+    fn add_popup(&mut self, ui: &mut egui::Ui, path: egui_dock::NodePath) {
+        let (surface, node) = (path.surface, path.node);
         ui.set_min_width(200.0);
         ui.style_mut().visuals.button_frame = false;
         let mut counter = 0;

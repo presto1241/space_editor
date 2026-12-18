@@ -6,7 +6,7 @@ use bevy::pbr::wireframe::{Wireframe, WireframePlugin};
 use space_shared::{EditorSet, EditorState};
 
 #[cfg(feature = "bevy_mod_outline")]
-use bevy_mod_outline::{OutlineBundle, OutlinePlugin, OutlineVolume};
+use bevy_mod_outline::{OutlineMode, OutlinePlugin, OutlineVolume};
 
 /// A marker for editor selected entities
 #[derive(Component, Default, Clone)]
@@ -26,7 +26,7 @@ impl Plugin for SelectedPlugin {
         #[cfg(feature = "bevy_mod_outline")]
         {
             if !app.is_plugin_added::<OutlinePlugin>() {
-                app.add_plugins(OutlinePlugin);
+                app.add_plugins(OutlinePlugin::EXTRUDE_VERTEX);
             }
         }
         app.add_systems(
@@ -66,26 +66,25 @@ fn selected_entity_wireframe_update(
     need_wireframe: Query<Entity, (Without<OutlineVolume>, With<Selected>)>,
 ) {
     for e in del_wireframe.iter() {
-        cmds.entity(e).remove::<OutlineBundle>();
+        cmds.entity(e).remove::<(OutlineVolume, OutlineMode)>();
     }
 
     for e in need_wireframe.iter() {
-        cmds.entity(e).insert(OutlineBundle {
-            outline: OutlineVolume {
+        cmds.entity(e).insert((
+            OutlineVolume {
                 visible: true,
                 colour: Color::srgb(1.0, 1.0, 0.0),
                 width: 2.0,
             },
-            mode: bevy_mod_outline::OutlineMode::RealVertex,
-            ..Default::default()
-        });
+            OutlineMode::ExtrudeReal,
+        ));
     }
 }
 
 #[cfg(feature = "bevy_mod_outline")]
 fn clear_wireframes(mut cmds: Commands, del_wireframe: Query<Entity, With<OutlineVolume>>) {
     for e in del_wireframe.iter() {
-        cmds.entity(e).remove::<OutlineBundle>();
+        cmds.entity(e).remove::<(OutlineVolume, OutlineMode)>();
     }
 }
 
@@ -105,8 +104,8 @@ mod tests {
         });
         app.update();
 
-        let mut query = app.world.query_filtered::<Entity, With<Wireframe>>();
-        assert_eq!(0, query.iter(&app.world).count());
+        let mut query = app.world_mut().query_filtered::<Entity, With<Wireframe>>();
+        assert_eq!(0, query.iter(app.world()).count());
     }
 
     #[test]
@@ -120,8 +119,8 @@ mod tests {
         });
         app.update();
 
-        let mut query = app.world.query_filtered::<Entity, With<Wireframe>>();
-        assert_eq!(0, query.iter(&app.world).count());
+        let mut query = app.world_mut().query_filtered::<Entity, With<Wireframe>>();
+        assert_eq!(0, query.iter(app.world()).count());
     }
 
     #[test]
@@ -138,6 +137,6 @@ mod tests {
         let mut query = app
             .world
             .query_filtered::<Entity, (With<Wireframe>, With<Selected>)>();
-        assert_eq!(2, query.iter(&app.world).count());
+        assert_eq!(2, query.iter(app.world()).count());
     }
 }

@@ -2,11 +2,11 @@ use std::any::{Any, TypeId};
 
 use bevy::{
     prelude::{AppTypeRegistry, ResMut},
-    reflect::Reflect,
+    reflect::PartialReflect,
 };
 use bevy_egui::egui;
 use space_shared::ext::bevy_inspector_egui::{
-    inspector_egui_impls::InspectorEguiImpl, reflect_inspector::InspectorUi,
+    inspector_egui_impls::InspectorEguiImpl, reflect_inspector::{InspectorUi, ProjectorReflect},
 };
 
 use space_prefab::component::EntityLink;
@@ -17,8 +17,8 @@ pub fn many_unimplemented<T: Any>(
     _options: &dyn Any,
     _id: egui::Id,
     _env: InspectorUi<'_, '_>,
-    _values: &mut [&mut dyn Reflect],
-    _projector: &dyn Fn(&mut dyn Reflect) -> &mut dyn Reflect,
+    _values: &mut [&mut dyn PartialReflect],
+    _projector: &dyn ProjectorReflect,
 ) -> bool {
     false
 }

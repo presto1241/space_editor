@@ -4,7 +4,7 @@ use crate::{
 };
 /// This mod contains start layouts templates for tabs
 /// It was created for easy customization of shown tabs on startup
-use bevy::prelude::*;
+use bevy::{ecs::component::Mutable, prelude::*};
 
 pub trait StartLayout {
     fn build(&self) -> egui_dock::DockState<TabNameHolder>;
@@ -67,21 +67,21 @@ impl GroupLayout<DoublePanel> for DoublePanelGroup {
 }
 
 pub trait GroupLayoutExt {
-    fn layout_push<R: GroupLayout<G> + Resource, N: TabName, G>(
+    fn layout_push<R: GroupLayout<G> + Resource<Mutability = Mutable>, N: TabName, G>(
         &mut self,
         group: G,
         tab: N,
     ) -> &mut Self;
-    fn layout_push_front<R: GroupLayout<G> + Resource, N: TabName, G>(
+    fn layout_push_front<R: GroupLayout<G> + Resource<Mutability = Mutable>, N: TabName, G>(
         &mut self,
         group: G,
         tab: N,
     ) -> &mut Self;
-    fn init_layout_group<R: GroupLayout<G> + Resource + Default, G>(&mut self) -> &mut Self;
+    fn init_layout_group<R: GroupLayout<G> + Resource<Mutability = Mutable> + Default, G>(&mut self) -> &mut Self;
 }
 
 impl GroupLayoutExt for App {
-    fn layout_push<R: GroupLayout<G> + Resource, N: TabName, G>(
+    fn layout_push<R: GroupLayout<G> + Resource<Mutability = Mutable>, N: TabName, G>(
         &mut self,
         group: G,
         tab: N,
@@ -92,7 +92,7 @@ impl GroupLayoutExt for App {
         self
     }
 
-    fn layout_push_front<R: GroupLayout<G> + Resource, N: TabName, G>(
+    fn layout_push_front<R: GroupLayout<G> + Resource<Mutability = Mutable>, N: TabName, G>(
         &mut self,
         group: G,
         tab: N,
@@ -103,7 +103,7 @@ impl GroupLayoutExt for App {
         self
     }
 
-    fn init_layout_group<R: GroupLayout<G> + Resource + Default, G>(&mut self) -> &mut Self {
+    fn init_layout_group<R: GroupLayout<G> + Resource<Mutability = Mutable> + Default, G>(&mut self) -> &mut Self {
         self.init_resource::<R>();
         self.add_systems(Startup, |mut editor: ResMut<EditorUi>, layout: Res<R>| {
             editor.set_layout(layout.as_ref());

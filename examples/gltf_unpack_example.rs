@@ -9,8 +9,8 @@ fn main() {
         .run();
 }
 
-fn setup(mut editor_events: EventWriter<EditorEvent>) {
-    editor_events.send(EditorEvent::LoadGltfAsPrefab(
+fn setup(mut editor_events: MessageWriter<EditorEvent>) {
+    editor_events.write(EditorEvent::LoadGltfAsPrefab(
         "models/low_poly_fighter_2.gltf".to_string(),
     ));
 }
